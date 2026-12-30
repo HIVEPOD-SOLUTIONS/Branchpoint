@@ -84,6 +84,28 @@ if ! command -v virtax-install >/dev/null; then
 fi
 if command -v virtax-install >/dev/null; then ok "virtax-install at $(command -v virtax-install)"; else bad "virtax-install did not install"; fi
 
+# Docker sets the FORWARD policy to DROP, and then nothing virtax's machines send out is forwarded; virtax's installer
+# names the two rules that let it through. A service puts them back after Docker starts, at every boot.
+if command -v docker >/dev/null; then
+  sudo tee /etc/systemd/system/virtax-forward.service >/dev/null <<'UNIT'
+[Unit]
+Description=Let virtax machines' traffic through Docker's DROP forward policy
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -C DOCKER-USER -s 10.64.0.0/10 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -s 10.64.0.0/10 -j ACCEPT'
+ExecStart=/bin/sh -c 'iptables -C DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT'
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  sudo systemctl daemon-reload && sudo systemctl enable --now virtax-forward.service >/dev/null 2>&1
+  if sudo iptables -C DOCKER-USER -s 10.64.0.0/10 -j ACCEPT 2>/dev/null; then ok "virtax machines' traffic let through Docker's forward policy"; else bad "the DOCKER-USER rules for 10.64.0.0/10 are not in place"; fi
+fi
+
 # Loose reverse-path filtering: machines' packets leave from addresses the host's card does not own. virtax's
 # installer warns when it is strict (1), and its Google Cloud guide sets it to 2 on workers.
 if [ "$(sysctl -n net.ipv4.conf.all.rp_filter)" = 1 ]; then

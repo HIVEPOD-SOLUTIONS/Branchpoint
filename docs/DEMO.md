@@ -6,12 +6,21 @@ on the right) and the status page in a browser tab beside it.
 
 ## Setup, off camera
 
+Ubuntu's `postgresql-client-18` has no pgbench (the server package has it), so pgbench runs from the `postgres:18`
+image, on the host's network, with Branchpoint's CA where the connection string looks for it:
+
+```bash
+cat >> ~/.bashrc <<'EOF'
+pgbench() { docker run --rm -it --network host -v "$HOME/.branchpoint/tls:$HOME/.branchpoint/tls:ro" docker.io/library/postgres:18 pgbench "$@"; }
+EOF
+source ~/.bashrc
+```
+
 A database that sleeps after 30 s without clients and takes a point every minute, with pgbench data, prewarmed:
 
 ```bash
-bin/bp gc && bin/bp doctor | tail -3            # the pool has room
+bin/bp gc && bin/bp doctor | tail -3            # all ok: the worker has room above the pool's reserve
 bin/bp create app --idle 30s --every 1m
-pgbench --version                                # 17 or later, for sslnegotiation=direct
 pgbench -i -s 10 "$(bin/bp connect app)"
 bin/bp sql app "CREATE EXTENSION IF NOT EXISTS pg_prewarm"
 bin/bp sql app "SELECT pg_prewarm('pgbench_accounts')"
@@ -46,4 +55,6 @@ bin/bp sql app "SELECT pg_prewarm('pgbench_accounts')"
   hence `grep -v connect:`; inside `$(…)` it is not shown. The database answers on port 443 to anyone with it.
 * Nothing else secret on screen either: no `env`, `deploy/cluster.toml`, `deploy/.virtax-state/` or API key, and no
   notifications.
+* **Room in the pool.** A database forked many times holds pool space until it is removed
+  ([finding 6](../README.md#findings-about-virtax)); with too little above the reserve, nothing new starts.
 * Afterwards, close port 9187 again.

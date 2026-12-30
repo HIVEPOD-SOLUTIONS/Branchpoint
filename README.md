@@ -205,16 +205,21 @@ Things learned building this, worth knowing for anyone building on virtax:
 
 ## Run it
 
-**Server:** Linux with KVM and kernel 6.17+ (Ubuntu 26.04), 8–16 GB RAM, 100 GB+ disk.
+**Server:** Linux with KVM (bare metal, or a VM with nested virtualization), Ubuntu 24.04 or 26.04, 8–16 GB RAM,
+100 GB+ disk. If its kernel is older than 6.17 or lacks `CONFIG_MAPPING_DIRTY_HELPERS`, `setup-server.sh` installs
+Ubuntu's generic kernel and asks for a reboot. On Google Cloud, `bash deploy/gcp.sh` (in Cloud Shell) makes a VM the
+way virtax's GCP guide does: an Intel N2 with nested virtualization, Ubuntu 26.04, IP forwarding, ports 80 and 443
+open. Without a domain, use `<ip-with-dashes>.sslip.io`: every name under it resolves to that address.
 
 ```bash
-git clone https://github.com/<you>/branchpoint && cd branchpoint
-scripts/setup-server.sh                     # checks KVM/kernel; installs docker, node 22, bun, psql 18, vx
+git clone https://github.com/HIVEPOD-SOLUTIONS/Branchpoint && cd Branchpoint
+scripts/setup-server.sh                     # generic kernel (reboot, run again); checks KVM; installs node 22, bun, docker, psql 18, vx
 bun install && bun run build && bun run build:agent
 bin/bp agent-image ghcr.io/<you>/bp-agent:0.1.0 && docker push ghcr.io/<you>/bp-agent:0.1.0
-# put your address and the agent image in deploy/single-node.toml, then:
-virtax-install up deploy/single-node.toml
-bin/bp init --api <control address> --domain db.example.com   # point *.db.example.com at the server in DNS
+scripts/cluster-toml.sh ghcr.io/<you>/bp-agent:0.1.0 > deploy/cluster.toml   # this server's addresses, the agent
+virtax-install up deploy/cluster.toml
+export VIRTAX_API_KEY=…                     # the operator key virtax-install saved in deploy/.virtax-state/
+bin/bp init --api <the server's own address> --domain 34-77-1-2.sslip.io   # or db.example.com, pointed at the server
 scripts/day1.sh                             # the four risky things, PASS/FAIL
 ```
 

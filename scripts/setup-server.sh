@@ -1,17 +1,41 @@
 #!/usr/bin/env bash
 # Prepares an Ubuntu server for virtax and Branchpoint. Run it on the server, as a user with sudo.
 # It checks what virtax needs (KVM, kernel 6.17+) and installs the tools: git, jq, openssl, docker, Node 22 (bp and
-# its agent run on it), Bun (it builds them), psql 18 (17+ is needed for sslnegotiation=direct) and vx.
+# its agent run on it), Bun (it builds them), psql 18 (17+ is needed for sslnegotiation=direct), vx and virtax-install.
 set -euo pipefail
 
 ok() { printf '  \033[32mok\033[0m    %s\n' "$*"; }
 bad() { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; failed=1; }
 failed=0
 
-echo "What virtax needs of this host"
+echo "The kernel"
+# virtax needs a kernel of 6.17 or later with CONFIG_MAPPING_DIRTY_HELPERS, which DKMS builds its host module against.
+# 24.04's own 6.8 is too old, and some cloud or minimal flavours lack the option (Debian's cloud kernel is refused); the
+# GCP kernel of Ubuntu 26.04 has it. When this one does not do, Ubuntu's generic kernel is installed and booted.
 kernel=$(uname -r)
 major=${kernel%%.*}; rest=${kernel#*.}; minor=${rest%%.*}
-if [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 17 ]; }; then ok "kernel $kernel"; else bad "kernel $kernel: virtax needs 6.17 or later (Ubuntu 26.04 has it; 24.04's 6.8 is too old)"; fi
+recent() { [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 17 ]; }; }
+helpers() { grep -q '^CONFIG_MAPPING_DIRTY_HELPERS=y' "/boot/config-$kernel" 2>/dev/null; }
+if recent && helpers; then
+  ok "kernel $kernel, with CONFIG_MAPPING_DIRTY_HELPERS"
+elif [ "${BP_KEEP_KERNEL:-}" = 1 ]; then
+  bad "kernel $kernel: $(recent || echo "older than 6.17")$(helpers || echo " lacks CONFIG_MAPPING_DIRTY_HELPERS") (kept, as BP_KEEP_KERNEL=1 asks)"
+else
+  release=$(. /etc/os-release && echo "$VERSION_ID")
+  package=$([ "$release" = "24.04" ] && echo linux-generic-hwe-24.04 || echo linux-generic)
+  echo "  kernel $kernel is $(recent && echo "missing CONFIG_MAPPING_DIRTY_HELPERS" || echo "older than 6.17"): installing $package"
+  sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$package" >/dev/null
+  newest=$(ls /boot/vmlinuz-*-generic | sed 's|/boot/vmlinuz-||' | sort -V | tail -1)
+  # Boot it even where a cloud kernel has a higher version number, which grub would pick otherwise.
+  echo "GRUB_DEFAULT=\"Advanced options for Ubuntu>Ubuntu, with Linux $newest\"" | sudo tee /etc/default/grub.d/99-branchpoint.cfg >/dev/null
+  sudo update-grub >/dev/null 2>&1
+  echo
+  echo "  Installed $newest and made it the default. Reboot, then run this script again:"
+  echo "    sudo reboot"
+  exit 0
+fi
+
+echo "What virtax needs of this host"
 if [ -e /dev/kvm ]; then ok "/dev/kvm"; else bad "/dev/kvm is missing: use bare metal, or a cloud instance with nested virtualization on"; fi
 mem=$(awk '/MemTotal/ {print int($2/1024/1024)}' /proc/meminfo)
 if [ "$mem" -ge 4 ]; then ok "${mem} GiB of memory"; else bad "${mem} GiB of memory: 4 or more is recommended (8-16 for benchmarks)"; fi
@@ -46,12 +70,30 @@ ok "bun $(bun -v)"
 
 if ! command -v vx >/dev/null; then curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh; fi
 ok "vx $(vx --version 2>/dev/null || echo installed)"
+# The installer, as docs.virtax.dev/setup/install gives it: it checks the release's SHA256SUMS.
+if ! command -v virtax-install >/dev/null; then curl -fsSL https://storage.googleapis.com/virtax-releases/install-virtax-install.sh | sh; fi
+ok "virtax-install $(virtax-install --version 2>/dev/null || echo installed)"
+
+# On Google Cloud, virtax's guide sets loose reverse-path filtering on workers: machines' packets leave from addresses
+# the VM's card does not own.
+if grep -qi 'google' /sys/class/dmi/id/product_name 2>/dev/null; then
+  printf 'net.ipv4.conf.all.rp_filter = 2\nnet.ipv4.conf.default.rp_filter = 2\n' | sudo tee /etc/sysctl.d/90-virtax.conf >/dev/null
+  sudo sysctl -q --system
+  ok "Google Cloud: rp_filter = 2"
+fi
+
+# virtax-install reaches every host over ssh, this one included: let this user ssh to itself with a key.
+address=$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')
+[ -f "$HOME/.ssh/id_ed25519" ] || ssh-keygen -q -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519"
+grep -qF "$(cat "$HOME/.ssh/id_ed25519.pub")" "$HOME/.ssh/authorized_keys" 2>/dev/null || cat "$HOME/.ssh/id_ed25519.pub" >> "$HOME/.ssh/authorized_keys"
+chmod 600 "$HOME/.ssh/authorized_keys"
+if ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$USER@$address" sudo -n true 2>/dev/null; then ok "ssh $USER@$address with passwordless sudo"; else bad "ssh $USER@$address with passwordless sudo"; fi
 
 echo
 echo "Next:"
-echo "  1. virtax-install: see https://docs.virtax.dev/setup/install, then"
-echo "     virtax-install up deploy/single-node.toml    (after putting your address and agent image in it)"
+echo "  1. log out and in again, so docker works without sudo"
 echo "  2. bun install && bun run build && bun run build:agent"
 echo "  3. bin/bp agent-image ghcr.io/<you>/bp-agent:0.1.0 && docker push ghcr.io/<you>/bp-agent:0.1.0"
-echo "  4. bin/bp init --api <control address> --domain db.<your domain>"
-echo "  5. scripts/day1.sh"
+echo "  4. scripts/cluster-toml.sh ghcr.io/<you>/bp-agent:0.1.0 > deploy/cluster.toml && virtax-install up deploy/cluster.toml"
+echo "  5. bin/bp init --api $address   (add --domain db.<your domain> once *.db.<your domain> points at this server)"
+echo "  6. scripts/day1.sh"

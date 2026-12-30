@@ -5,3 +5,6 @@ dist/
 .branchpoint/
 bench/results/*.json
 !bench/results/.gitkeep
+deploy/cluster.toml
+# virtax-install keeps the cluster's secrets and the operator's API key here, next to the cluster file
+.virtax-state/

@@ -74,13 +74,13 @@ ok "vx $(vx --version 2>/dev/null || echo installed)"
 if ! command -v virtax-install >/dev/null; then curl -fsSL https://storage.googleapis.com/virtax-releases/install-virtax-install.sh | sh; fi
 ok "virtax-install $(virtax-install --version 2>/dev/null || echo installed)"
 
-# On Google Cloud, virtax's guide sets loose reverse-path filtering on workers: machines' packets leave from addresses
-# the VM's card does not own.
-if grep -qi 'google' /sys/class/dmi/id/product_name 2>/dev/null; then
+# Loose reverse-path filtering: machines' packets leave from addresses the host's card does not own. virtax's
+# installer warns when it is strict (1), and its Google Cloud guide sets it to 2 on workers.
+if [ "$(sysctl -n net.ipv4.conf.all.rp_filter)" = 1 ]; then
   printf 'net.ipv4.conf.all.rp_filter = 2\nnet.ipv4.conf.default.rp_filter = 2\n' | sudo tee /etc/sysctl.d/90-virtax.conf >/dev/null
   sudo sysctl -q --system
-  ok "Google Cloud: rp_filter = 2"
 fi
+ok "rp_filter = $(sysctl -n net.ipv4.conf.all.rp_filter)"
 
 # virtax-install reaches every host over ssh, this one included: let this user ssh to itself with a key.
 address=$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')

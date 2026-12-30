@@ -207,9 +207,18 @@ Things learned building this, worth knowing for anyone building on virtax:
 
 **Server:** Linux with KVM (bare metal, or a VM with nested virtualization), Ubuntu 24.04 or 26.04, 8–16 GB RAM,
 100 GB+ disk. If its kernel is older than 6.17 or lacks `CONFIG_MAPPING_DIRTY_HELPERS`, `setup-server.sh` installs
-Ubuntu's generic kernel and asks for a reboot. On Google Cloud, `bash deploy/gcp.sh` (in Cloud Shell) makes a VM the
-way virtax's GCP guide does: an Intel N2 with nested virtualization, Ubuntu 26.04, IP forwarding, ports 80 and 443
-open. Without a domain, use `<ip-with-dashes>.sslip.io`: every name under it resolves to that address.
+Ubuntu's generic kernel and asks for a reboot. Two scripts make a cloud server for it, with ports 80, 443 and
+30000–32767 open and the API port closed:
+
+* **Google Cloud:** `bash deploy/gcp.sh` (in Cloud Shell) makes a VM the way virtax's GCP guide does: an Intel N2
+  with nested virtualization, Ubuntu 26.04, IP forwarding.
+* **AWS:** `bash deploy/aws.sh` (in CloudShell, or with AWS CLI 2.33.21+) makes an `m7i.xlarge` with nested
+  virtualization (Intel only on EC2), which fits the 5-vCPU quota a new account starts with. Ubuntu 26.04, 200 GiB
+  gp3, source/destination check off. `TYPE=c5n.metal` makes bare metal instead, the kind virtax's AWS guide tests
+  (it needs a 72-vCPU quota, and a metal instance takes up to 20 minutes to boot). It checks the quota first and
+  prints the increase request if it is too low.
+
+Without a domain, use `<ip-with-dashes>.sslip.io`: every name under it resolves to that address.
 
 ```bash
 git clone https://github.com/HIVEPOD-SOLUTIONS/Branchpoint && cd Branchpoint

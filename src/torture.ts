@@ -164,11 +164,20 @@ async function loadOutside(ctx: Ctx, db: Database, clients: number): Promise<Loa
     name,
     from: await client.image.oci(disk),
     cpus: 2,
-    command: ["sleep", "infinity"],
+    // The arguments too: a machine keeps its image's own unless given others, and postgres:18's would make this
+    // `sleep infinity postgres`, which sleep refuses, and the machine stops at once.
+    command: ["sleep"],
+    args: ["infinity"],
     devices: [client.machine.device.net({ name: NET, network: config.network as NetworkId })],
     labels: { [L.app]: APP, [L.load]: db.name },
   })) as OciMachine;
   machine = (await client.machine.until(machine, "running")) as OciMachine;
+  const now = await client.machine.get(machine);
+  if (now.phase !== "running") {
+    await retire(machine);
+    const ended = now.kind === "oci" && now.ended ? ("code" in now.ended ? `its command ended with code ${now.ended.code}` : `its command ended on ${now.ended.signal}`) : `it is ${now.phase}`;
+    throw new Error(`the load machine did not stay up: ${ended}`);
+  }
   const process = await spawnLoad(ctx, machine, pgbench(address, clients), { PGPASSWORD: secret });
   return {
     where: `from a machine of their own, over the network to ${address}`,

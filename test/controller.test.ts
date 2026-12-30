@@ -269,6 +269,9 @@ describe("the torture test", () => {
     expect(ran.find((exec) => exec.command.includes("-i"))?.machine).toBe(made.db.machine.id);
     expect(ran.filter((exec) => exec.command[0] === "pg_amcheck")).toHaveLength(3);
 
+    // The load machine stays up on sleep alone: its arguments are given, so the image's own ("postgres") are not added.
+    const madeLoad = s.control.server.calls.find((call) => call.method === "Machine.Create" && (call.request as any)?.described?.labels?.labels?.[L.load] === "tortured");
+    expect((madeLoad?.request as any)?.start?.oci?.inside?.run).toMatchObject({ command: ["sleep"], args: ["infinity"] });
     expect(await s.client.machine.list({ labels: { [L.load]: "tortured" } })).toHaveLength(0);
     expect((await databases(s.client)).map((db) => db.name)).not.toContain("tortured-t1");
     expect(readFileSync(join(out, readdirSync(out).find((file) => file.endsWith(".md"))!), "utf8")).toContain("from a machine of their own");

@@ -1,11 +1,12 @@
 // The controller's flows against virtax's own fake control plane, through the real SDK and its wire.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaults, loadCredentials, type Config } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
+import { torture } from "../src/torture.ts";
 import * as ops from "../src/ops.ts";
 import { L, database, databases, history, hostsOf } from "../src/vx.ts";
 import { sim, type Sim } from "./helpers/sim.ts";
@@ -245,4 +246,31 @@ describe("the daemon", () => {
       daemon.stop();
     }
   });
+});
+
+describe("the torture test", () => {
+  test("forks under load from a machine of its own, and takes that machine away after", async () => {
+    const made = await ops.create(ctx, "tortured", { host: false });
+    const address = (await s.client.machine.net(made.db.machine, "eth0")).ip;
+    const out = mkdtempSync(join(tmpdir(), "bp-torture-"));
+    const before = s.execs.length;
+    const report = await torture(ctx, "tortured", { forks: 2, scale: 1, clients: 3, init: true, amcheck: true, keep: false, out, load: "outside", warmUpMs: 0 });
+    expect(report.clean).toBe(2);
+    expect(report.options.load).toBe("outside");
+    expect(report.load.where).toContain(address);
+
+    const ran = s.execs.slice(before);
+    const load = ran.find((exec) => exec.command[0] === "pgbench" && exec.command.includes("-T"))!;
+    expect(load.machine).not.toBe(made.db.machine.id);
+    expect(load.command).toEqual(expect.arrayContaining(["-h", address, "-c", "3"]));
+    expect(load.env["PGPASSWORD"]).toBe(loadCredentials()["tortured"]);
+    // pgbench -i and pg_amcheck run in the database's machines themselves.
+    expect(ran.find((exec) => exec.command.includes("-i"))?.machine).toBe(made.db.machine.id);
+    expect(ran.filter((exec) => exec.command[0] === "pg_amcheck")).toHaveLength(3);
+
+    expect(await s.client.machine.list({ labels: { [L.load]: "tortured" } })).toHaveLength(0);
+    expect((await databases(s.client)).map((db) => db.name)).not.toContain("tortured-t1");
+    expect(readFileSync(join(out, readdirSync(out).find((file) => file.endsWith(".md"))!), "utf8")).toContain("from a machine of their own");
+    rmSync(out, { recursive: true, force: true });
+  }, 30_000);
 });

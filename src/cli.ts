@@ -14,7 +14,7 @@ import * as ops from "./ops.ts";
 import { proxy } from "./proxy.ts";
 import { ms } from "./stats.ts";
 import { ensureTls } from "./tls.ts";
-import { torture } from "./torture.ts";
+import { torture, type LoadPlace } from "./torture.ts";
 import { formatDuration, formatMoment, formatSize, parseDuration, parseMoment } from "./units.ts";
 import { APP, L, databases, database, history, hostsOf, open, type Database } from "./vx.ts";
 
@@ -377,8 +377,9 @@ program
   .option("--init", "run pgbench -i even when its tables exist")
   .option("--no-amcheck", "skip pg_amcheck")
   .option("--keep", "keep the branches")
+  .addOption(new Option("--load <where>", "where pgbench runs: a machine of its own, over the network, or the database's own machine").choices(["outside", "inside"]).default("outside"))
   .option("--out <dir>", "where reports go", resolve("bench/results"))
-  .action(async (name: string, options: { forks: number; scale: number; clients: number; init?: boolean; amcheck: boolean; keep?: boolean; out: string }) =>
+  .action(async (name: string, options: { forks: number; scale: number; clients: number; init?: boolean; amcheck: boolean; keep?: boolean; load: LoadPlace; out: string }) =>
     withCtx(async (ctx) => {
       const report = await torture(ctx, name, { ...options, init: Boolean(options.init), keep: Boolean(options.keep) }, (check) =>
         say(`fork ${String(check.index).padStart(3)}: ${check.ok ? "clean" : "NOT CLEAN"}  ${ms(check.totalMs)} to safe, held still ${check.heldStillMs === null ? "?" : ms(check.heldStillMs)}, ${check.sessionsEnded} sessions ended, ${check.rolledBack} rolled back, invariant ${check.invariant.ok ? "ok" : "BROKEN"}, amcheck ${check.amcheck ? (check.amcheck.ok ? "ok" : "FAILED") : "-"}${check.error ? `: ${check.error}` : ""}`),

@@ -4,7 +4,7 @@
 
 import * as grpc from "@grpc/grpc-js";
 import { connect, type Client } from "virtax";
-import { control, type Control } from "virtax/testing";
+import { control, type Control, type FakeExec } from "virtax/testing";
 import { METHODS, decode, type ForkReport, type QueryRequest, type Status } from "../../shared/protocol.ts";
 
 export interface SimAgent {
@@ -19,7 +19,7 @@ export interface SimAgent {
    * before-capture once the cluster has agreed, after the call has answered. */
   markDelayMs: number;
   /** Each capture as the agent knows it: when it was first seen, and the WAL mark its hook took. */
-  captured: Map<string, { seenAt: number; lsn: string | null }>;
+  captured: Map<string, { seenAt: number; lsn: string | null; counted: boolean }>;
 }
 
 type W = Record<string, any>;
@@ -31,6 +31,8 @@ export interface Sim {
    * client gives no flow-control credit back), so each test takes its own. */
   fresh(): Promise<Client>;
   agents: Map<string, SimAgent>;
+  /** Every command run in a machine (exec and spawn), in order. */
+  execs: FakeExec[];
   agent(machine: string): SimAgent;
   close(): Promise<void>;
 }
@@ -39,7 +41,7 @@ const encoder = new TextEncoder();
 
 /** The fake control plane with the simulated agent behind it. `at` binds it where a separate process can reach it,
  * such as 127.0.0.1:7400 for `bp` run against it (scripts/fake-cluster.ts). */
-export async function simControl(at: { address?: string; port?: number; dial?: boolean; lively?: boolean } = {}): Promise<Pick<Sim, "control" | "agents" | "agent">> {
+export async function simControl(at: { address?: string; port?: number; dial?: boolean; lively?: boolean } = {}): Promise<Pick<Sim, "control" | "agents" | "agent" | "execs">> {
   const { lively, ...bind } = at;
   const agents = new Map<string, SimAgent>();
   const agent = (machine: string) => {
@@ -51,6 +53,7 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
     return found;
   };
   let ctl: Control;
+  const execs: FakeExec[] = [];
 
   const answer = (machineId: string, method: string, request: Uint8Array): unknown => {
     const state = agent(machineId);
@@ -63,12 +66,14 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
         if (lively) live(state, machineId, labels["bp-db"] ?? "", now);
         // A capture counts, with the mark of the WAL at that moment, once its hook has run.
         for (const point of (ctl.state["points"] as Map<string, W>).values()) {
-          if (point["of"] === machineId && !state.captured.has(point["id"])) state.captured.set(point["id"], { seenAt: now, lsn: null });
+          if (point["of"] === machineId && !state.captured.has(point["id"])) state.captured.set(point["id"], { seenAt: now, lsn: null, counted: false });
         }
         let captures = 0;
         let lastCapture: Status["lastCapture"] = null;
         for (const mark of state.captured.values()) {
-          if (now - mark.seenAt < state.markDelayMs) continue;
+          // Once counted, always counted: the agent's count of captures only goes up.
+          if (!mark.counted && now - mark.seenAt < state.markDelayMs) continue;
+          mark.counted = true;
           mark.lsn ??= state.lsn;
           captures += 1;
           lastCapture = { at: new Date(mark.seenAt).toISOString(), lsn: mark.lsn, timeline: 1, clientSessions: state.sessions, openTransactions: 0 };
@@ -148,21 +153,25 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
           });
         }),
     },
-    exec: (exec) => ({ output: `ran ${exec.command.join(" ")}\n`, code: 0 }),
+    exec: (exec) => {
+      execs.push(exec);
+      return { output: `ran ${exec.command.join(" ")}\n`, code: 0 };
+    },
     ...bind,
   });
   // The SDK takes a bare address as one control node's, asks the cluster for its control nodes and dials the one it
   // is told of: a fake on another address must say its own, or callers are handed to whatever answers on 127.0.0.1.
   if (bind.address) for (const node of ctl.state["controls"] as W[]) node["at"] = bind.address;
-  return { control: ctl, agents, agent };
+  return { control: ctl, agents, agent, execs };
 }
 
 export async function sim(): Promise<Sim> {
-  const { control: ctl, agents, agent } = await simControl();
+  const { control: ctl, agents, agent, execs } = await simControl();
   const made: Sim = {
     control: ctl,
     client: await connect({ endpoint: "127.0.0.1" }),
     agents,
+    execs,
     agent,
     async fresh() {
       await made.client.close();

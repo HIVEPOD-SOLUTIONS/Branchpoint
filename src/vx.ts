@@ -21,6 +21,8 @@ export const L = {
   every: "bp-every",
   keep: "bp-keep",
   restoring: "bp-restoring",
+  /** On the machine pgbench runs in for `bp torture`: the database it loads. */
+  load: "bp-load",
   kind: "bp-kind",
   at: "bp-at",
   lsn: "bp-lsn",

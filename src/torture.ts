@@ -10,13 +10,20 @@
 //     against its checksum.
 //
 // Then a write and a commit in the branch: a fork that kept a lock or waits on a standby would hang there.
+//
+// The load comes, unless told otherwise, from a machine of its own on Branchpoint's network, as application servers
+// reach a database. In each fork its sessions talk to a client that answers no more, and the agent ends every one:
+// what they had not committed is rolled back there.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Process } from "virtax";
-import { branch, remove, type Ctx, type Timings } from "./ops.ts";
+import type { NetworkId, OciMachine, Process } from "virtax";
+import { branch, password, remove, type Ctx, type Timings } from "./ops.ts";
 import { markdownTable, ms, summarize } from "./stats.ts";
-import { database, type Database } from "./vx.ts";
+import { APP, L, NET, baseDisk, database, machineName, type Database } from "./vx.ts";
+
+/** Where pgbench runs: in a machine of its own, over the network, or in the database's own machine, on loopback. */
+export type LoadPlace = "outside" | "inside";
 
 export interface TortureOptions {
   forks: number;
@@ -26,6 +33,9 @@ export interface TortureOptions {
   amcheck: boolean;
   keep: boolean;
   out: string;
+  load: LoadPlace;
+  /** How long the load runs before the first fork; 5 s unless given. */
+  warmUpMs?: number;
 }
 
 export interface Invariant {
@@ -58,10 +68,10 @@ export interface TortureReport {
   db: string;
   startedAt: string;
   finishedAt: string;
-  options: Omit<TortureOptions, "out">;
+  options: Omit<TortureOptions, "out" | "warmUpMs">;
   forks: ForkCheck[];
   parent: { invariant: Invariant; amcheck: { ok: boolean; code: number; output: string } | null };
-  load: { output: string };
+  load: { where: string; output: string };
   clean: number;
   corrupt: number;
 }
@@ -95,12 +105,17 @@ export async function hasPgbench(ctx: Ctx, db: Database): Promise<boolean> {
   return (rows[0] as { made: boolean }).made;
 }
 
-/** pgbench running inside the machine on loopback until it is stopped. Its sessions come along into every fork, where
- * the agent ends them: what they had not committed is rolled back. */
-export async function startLoad(ctx: Ctx, db: Database, clients: number): Promise<{ process: Process; output: () => string }> {
-  const process = await ctx.client.machine.spawn(db.machine, [
-    "pgbench", "-h", "127.0.0.1", "-U", "postgres", "-n", "-c", String(clients), "-j", String(Math.min(clients, 4)), "-T", "86400", "-P", "10", "postgres",
-  ]);
+interface Load {
+  where: string;
+  output: () => string;
+  stop: () => Promise<void>;
+}
+
+const pgbench = (host: string, clients: number) => [
+  "pgbench", "-h", host, "-U", "postgres", "-n", "-c", String(clients), "-j", String(Math.min(clients, 4)), "-T", "86400", "-P", "10", "postgres",
+];
+
+function collect(process: Process): () => string {
   let text = "";
   void (async () => {
     for await (const chunk of process.output) text += decoder.decode(chunk);
@@ -108,7 +123,61 @@ export async function startLoad(ctx: Ctx, db: Database, clients: number): Promis
   void (async () => {
     for await (const chunk of process.errors) text += decoder.decode(chunk);
   })().catch(() => {});
-  return { process, output: () => text };
+  return () => text;
+}
+
+/** pgbench reads nothing: its input is closed at once. */
+async function spawnLoad(ctx: Ctx, machine: OciMachine | Database["machine"], command: string[], env: Record<string, string> = {}): Promise<Process> {
+  const process = await ctx.client.machine.spawn(machine, command, { env });
+  await process.end().catch(() => {});
+  return process;
+}
+
+async function stopProcess(process: Process): Promise<void> {
+  await process.signal("INT").catch(() => {});
+  await Promise.race([process.exit.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 10_000))]);
+}
+
+/** pgbench inside the database's machine, on loopback. A fork carries a copy of the pgbench process too, and virtax's
+ * init may stop it before the agent's hook runs: its sessions are then gone, rolled back by Postgres itself. */
+async function loadInside(ctx: Ctx, db: Database, clients: number): Promise<Load> {
+  const process = await spawnLoad(ctx, db.machine, pgbench("127.0.0.1", clients));
+  return { where: "inside the database's machine", output: collect(process), stop: () => stopProcess(process) };
+}
+
+/** pgbench in a machine of its own on Branchpoint's network, reaching the database at its address with its password. */
+async function loadOutside(ctx: Ctx, db: Database, clients: number): Promise<Load> {
+  const { client, config } = ctx;
+  const secret = password(db);
+  if (!secret) throw new Error(`there is no password for ${db.root} on this computer: run torture where the database was made, or with --load inside`);
+  const address = (await client.machine.net(db.machine, NET)).ip;
+  const name = `${machineName(db.name)}-load`;
+  const retire = async (machine: OciMachine | { id: OciMachine["id"] }) => {
+    await client.machine.stop(machine.id, { force: true, wait: true }).catch(() => {});
+    await client.machine.remove(machine.id, { disks: "all" }).catch(() => {});
+  };
+  // One left by a run that was cut short.
+  for (const old of await client.machine.list({ labels: { [L.app]: APP, [L.load]: db.name } })) await retire(old);
+
+  const disk = await client.disk.copy(await baseDisk(client, config.image), { name: `${name}-boot`, labels: { [L.app]: APP, [L.load]: db.name } }, { wait: true });
+  let machine = (await client.machine.create({
+    name,
+    from: await client.image.oci(disk),
+    cpus: 2,
+    command: ["sleep", "infinity"],
+    devices: [client.machine.device.net({ name: NET, network: config.network as NetworkId })],
+    labels: { [L.app]: APP, [L.load]: db.name },
+  })) as OciMachine;
+  machine = (await client.machine.until(machine, "running")) as OciMachine;
+  const process = await spawnLoad(ctx, machine, pgbench(address, clients), { PGPASSWORD: secret });
+  return {
+    where: `from a machine of their own, over the network to ${address}`,
+    output: collect(process),
+    stop: async () => {
+      await stopProcess(process);
+      await retire(machine);
+    },
+  };
 }
 
 export async function torture(ctx: Ctx, name: string, options: TortureOptions, onFork: (check: ForkCheck) => void = () => {}): Promise<TortureReport> {
@@ -119,9 +188,9 @@ export async function torture(ctx: Ctx, name: string, options: TortureOptions, o
     await pgbenchInit(ctx, parent, options.scale);
   }
 
-  ctx.log(`starting ${options.clients} pgbench clients`);
-  const load = await startLoad(ctx, parent, options.clients);
-  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  const load = options.load === "inside" ? await loadInside(ctx, parent, options.clients) : await loadOutside(ctx, parent, options.clients);
+  ctx.log(`${options.clients} pgbench clients running ${load.where}`);
+  await new Promise((resolve) => setTimeout(resolve, options.warmUpMs ?? 5_000));
 
   const forks: ForkCheck[] = [];
   try {
@@ -158,8 +227,7 @@ export async function torture(ctx: Ctx, name: string, options: TortureOptions, o
       onFork(check);
     }
   } finally {
-    await load.process.signal("INT").catch(() => {});
-    await Promise.race([load.process.exit, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+    await load.stop();
   }
 
   ctx.log("checking the parent once the load has stopped");
@@ -168,10 +236,10 @@ export async function torture(ctx: Ctx, name: string, options: TortureOptions, o
     db: name,
     startedAt: startedAt.toISOString(),
     finishedAt: new Date().toISOString(),
-    options: { forks: options.forks, scale: options.scale, clients: options.clients, init: options.init, amcheck: options.amcheck, keep: options.keep },
+    options: { forks: options.forks, scale: options.scale, clients: options.clients, init: options.init, amcheck: options.amcheck, keep: options.keep, load: options.load },
     forks,
     parent: { invariant: await invariant(ctx, settled), amcheck: options.amcheck ? await amcheck(ctx, settled) : null },
-    load: { output: load.output().slice(-8_000) },
+    load: { where: load.where, output: load.output().slice(-8_000) },
     clean: forks.filter((check) => check.ok).length,
     corrupt: forks.filter((check) => !check.ok).length,
   };
@@ -192,8 +260,9 @@ export function tortureMarkdown(report: TortureReport): string {
   return [
     `# Fork torture: ${report.db}`,
     "",
-    `**${report.forks.length} forks under pgbench load (${report.options.clients} clients, scale ${report.options.scale}): ${report.clean} clean, ${report.corrupt} not.**`,
+    `**${report.forks.length} forks under pgbench load (${report.options.clients} clients ${report.load.where ?? ""}, scale ${report.options.scale}): ${report.clean} clean, ${report.corrupt} not.**`,
     "",
+    `- Transactions in flight at the capture, rolled back in the fork: median ${summarize(forks.map((check) => check.rolledBack)).median} per fork; forks that had at least one: ${forks.filter((check) => check.rolledBack > 0).length} of ${forks.length}.`,
     `- Logical invariant (Σ accounts = Σ tellers = Σ branches = Σ history) held in ${report.forks.filter((check) => check.invariant.ok).length} of ${report.forks.length} forks.`,
     `- pg_amcheck --heapallindexed (with data checksums) clean in ${report.forks.filter((check) => check.amcheck?.ok).length} of ${amchecked} forks.`,
     `- Every fork took a write and a commit: ${report.forks.filter((check) => check.writable).length} of ${report.forks.length}.`,
@@ -208,7 +277,7 @@ export function tortureMarkdown(report: TortureReport): string {
       row("Capture → branch safe to use", forks.map((check) => check.totalMs)),
     ]),
     "",
-    `Sessions ended per fork: median ${summarize(forks.map((check) => check.sessionsEnded)).median}; open transactions rolled back per fork: median ${summarize(forks.map((check) => check.rolledBack)).median}.`,
+    `Inherited sessions the agent ended per fork: median ${summarize(forks.map((check) => check.sessionsEnded)).median} (the clients, and the agent's own connection from before the fork).`,
     "",
     ...report.forks.filter((check) => !check.ok).map((check) => `- fork ${check.index} (${check.branch}): ${check.error ?? JSON.stringify({ invariant: check.invariant, amcheck: check.amcheck?.output })}`),
     "",

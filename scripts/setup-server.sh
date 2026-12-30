@@ -72,11 +72,17 @@ if ! command -v bun >/dev/null; then curl -fsSL https://bun.sh/install | bash -s
 export PATH="$HOME/.bun/bin:$PATH"
 ok "bun $(bun -v)"
 
+# vx and virtax-install go to ~/.local/bin, which Ubuntu puts on the PATH at the next login; this run sees it now.
+mkdir -p "$HOME/.local/bin"
+export PATH="$HOME/.local/bin:$PATH"
 if ! command -v vx >/dev/null; then curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh; fi
-ok "vx $(vx --version 2>/dev/null || echo installed)"
-# The installer, as docs.virtax.dev/setup/install gives it: it checks the release's SHA256SUMS.
-if ! command -v virtax-install >/dev/null; then curl -fsSL https://storage.googleapis.com/virtax-releases/install-virtax-install.sh | sh; fi
-ok "virtax-install $(virtax-install --version 2>/dev/null || echo installed)"
+if command -v vx >/dev/null; then ok "vx at $(command -v vx)"; else bad "vx did not install"; fi
+# The installer, as docs.virtax.dev/setup/install gives it: it checks the release's SHA256SUMS. Unless told where,
+# it installs into the directory it runs in.
+if ! command -v virtax-install >/dev/null; then
+  curl -fsSL https://storage.googleapis.com/virtax-releases/install-virtax-install.sh | VIRTAX_INSTALL_DIR="$HOME/.local/bin" sh
+fi
+if command -v virtax-install >/dev/null; then ok "virtax-install at $(command -v virtax-install)"; else bad "virtax-install did not install"; fi
 
 # Loose reverse-path filtering: machines' packets leave from addresses the host's card does not own. virtax's
 # installer warns when it is strict (1), and its Google Cloud guide sets it to 2 on workers.
@@ -94,7 +100,7 @@ chmod 600 "$HOME/.ssh/authorized_keys"
 if ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$USER@$address" sudo -n true 2>/dev/null; then ok "ssh $USER@$address with passwordless sudo"; else bad "ssh $USER@$address with passwordless sudo"; fi
 
 echo
-echo "Next:"
+echo "Next (in a new login, or after: export PATH=\"\$HOME/.local/bin:\$PATH\"):"
 echo "  1. log out and in again, so docker works without sudo"
 echo "  2. bun install && bun run build && bun run build:agent"
 echo "  3. bin/bp agent-image ghcr.io/<you>/bp-agent:0.1.0 && docker push ghcr.io/<you>/bp-agent:0.1.0"

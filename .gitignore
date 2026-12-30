@@ -8,3 +8,5 @@ bench/results/*.json
 deploy/cluster.toml
 # virtax-install keeps the cluster's secrets and the operator's API key here, next to the cluster file
 .virtax-state/
+# virtax-install drops its binary where it is run, unless told otherwise
+/virtax-install

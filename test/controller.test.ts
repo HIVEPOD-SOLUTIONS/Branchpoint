@@ -1,0 +1,190 @@
+// The controller's flows against virtax's own fake control plane, through the real SDK and its wire.
+
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { defaults, loadCredentials, type Config } from "../src/config.ts";
+import { Daemon } from "../src/daemon.ts";
+import * as ops from "../src/ops.ts";
+import { L, database, databases, history, hostsOf } from "../src/vx.ts";
+import { sim, type Sim } from "./helpers/sim.ts";
+
+let s: Sim;
+let ctx: ops.Ctx;
+let config: Config;
+let home: string;
+
+beforeAll(async () => {
+  home = mkdtempSync(join(tmpdir(), "bp-home-"));
+  process.env["BP_HOME"] = home;
+  s = await sim();
+  const network = await s.client.network.create({ name: "branchpoint" });
+  config = { ...defaults, network: network.id, agentService: "metrics", domain: "db.test", defaults: { ...defaults.defaults, idle: "1s", every: "off" } };
+});
+
+beforeEach(async () => {
+  ctx = ops.context(await s.fresh(), config);
+});
+
+afterAll(async () => {
+  await s?.close();
+  rmSync(home, { recursive: true, force: true });
+});
+
+describe("a database's life", () => {
+  test("create makes a machine, a pass-mode host that wakes it, and a password", async () => {
+    const made = await ops.create(ctx, "main");
+    expect(made.db.name).toBe("main");
+    expect(made.db.machine.phase).toBe("running");
+    expect(made.db.machine.name).toBe("bp-main");
+    expect(made.db.machine.args).toContain("shared_buffers=256MB");
+    expect(made.db.idleAfterMs).toBe(1_000);
+    expect(made.host?.hostname).toBe("main.db.test");
+    expect(made.host?.mode).toBe("pass");
+    expect(made.host?.wakes).toBe(true);
+    expect(made.host?.to?.machine).toBe(made.db.machine.id);
+    expect(loadCredentials()["main"]).toHaveLength(24);
+    expect(s.agent(made.db.machine.id).calls).toContain("/branchpoint.v1.Agent/Tls");
+    await expect(ops.create(ctx, "main")).rejects.toThrow(/exists already/);
+    await expect(ops.create(ctx, "Main!")).rejects.toThrow(/cannot be a database's name/);
+  });
+
+  test("branch captures the parent, starts from the point and waits for the fork to be safe", async () => {
+    const parent = await database(s.client, "main");
+    s.agent(parent.machine.id).lsn = "0/3000148";
+    const made = await ops.branch(ctx, "main", "fix-migration");
+    expect(made.db.parent).toBe("main");
+    expect(made.db.root).toBe("main");
+    expect(made.db.from).toBe(made.point.point.id);
+    expect(made.point.kind).toBe("branch");
+    expect(made.point.lsn).toBe("0/3000148");
+    expect(made.fork.done).toBe(true);
+    expect(made.fork.rolledBack).toBe(1);
+    expect(made.host?.hostname).toBe("fix-migration.db.test");
+    expect(Object.keys(made.timings)).toEqual(["capture", "disk", "start", "fork-safe", "host"]);
+    // The agent was configured with the branch's own name.
+    const services = s.control.state["machines"].get(made.db.machine.id)["inside"]["services"];
+    expect(JSON.stringify(services)).toContain("fix-migration");
+    // The point is the parent's history, and the branch needs it.
+    expect((await history(s.client, "main")).map((entry) => entry.point.id)).toContain(made.point.point.id);
+  });
+
+  test("a branch of a branch keeps the family's root", async () => {
+    const made = await ops.branch(ctx, "fix-migration", "fix-2", { host: false });
+    expect(made.db.parent).toBe("fix-migration");
+    expect(made.db.root).toBe("main");
+    expect(made.host).toBeNull();
+  });
+
+  test("points: manual, pinned, and found by moment", async () => {
+    const db = await database(s.client, "main");
+    const first = await ops.capture(ctx, db, "manual");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const middle = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const second = await ops.capture(ctx, db, "manual", { pin: true });
+    expect(second.history.pinned).toBe(true);
+    expect((await ops.pointAt(ctx, "main", new Date(middle))).point.id).toBe(first.history.point.id);
+    expect((await ops.pointAt(ctx, "main", new Date())).point.id).toBe(second.history.point.id);
+    await expect(ops.pointAt(ctx, "main", new Date(0))).rejects.toThrow(/no point/);
+    const unpinned = await ops.pin(ctx, second.history.point.id, false);
+    expect(unpinned.pinned).toBe(false);
+  });
+
+  test("restore starts the point beside the database, moves the host, and retires the old machine", async () => {
+    const before = await database(s.client, "main");
+    const target = await ops.pointAt(ctx, "main", new Date());
+    const done = await ops.restore(ctx, "main", { point: target.point.id });
+    expect(done.db.machine.id).not.toBe(before.machine.id);
+    expect(done.db.machine.name).toBe("bp-main");
+    expect(done.db.machine.labels?.[L.restoring]).toBeUndefined();
+    expect(done.db.from).toBe(target.point.id);
+    expect(done.safety?.pinned).toBe(true);
+    expect(done.safety?.kind).toBe("pre-restore");
+    const [host] = await hostsOf(s.client, "main");
+    expect(host?.to?.machine).toBe(done.db.machine.id);
+    await expect(s.client.machine.get(before.machine.id)).rejects.toThrow();
+    expect((await databases(s.client)).filter((db) => db.name === "main")).toHaveLength(1);
+  });
+
+  test("hibernate and wake", async () => {
+    expect((await ops.hibernate(ctx, "fix-2")).outcome).toBe("hibernated");
+    expect((await database(s.client, "fix-2")).machine.phase).toBe("hibernated");
+    expect((await ops.wake(ctx, "fix-2")).outcome).toBe("running");
+  });
+
+  test("remove takes the machine, its host and its points, and keeps what other branches need", async () => {
+    const branch = await database(s.client, "fix-migration");
+    const gone = await ops.remove(ctx, "fix-migration");
+    expect(gone.branches).toEqual(["fix-2"]);
+    await expect(database(s.client, "fix-migration")).rejects.toThrow(/no database/);
+    expect(await hostsOf(s.client, "fix-migration")).toHaveLength(0);
+    // fix-2 started from one of fix-migration's points: that point stays.
+    const fix2 = await database(s.client, "fix-2");
+    expect(await s.client.point.get(fix2.from as never)).toBeDefined();
+    expect(branch.from).not.toBeNull();
+  });
+
+  test("the family's password goes with its last database", async () => {
+    await ops.remove(ctx, "fix-2");
+    expect(loadCredentials()["main"]).toBeDefined();
+    await ops.remove(ctx, "main");
+    expect(loadCredentials()["main"]).toBeUndefined();
+    expect(await databases(s.client)).toHaveLength(0);
+  });
+});
+
+describe("the daemon", () => {
+  let daemon: Daemon;
+  beforeEach(() => {
+    daemon = new Daemon(ctx, { tickMs: 1_000, retentionEveryMs: 60_000, minAwakeMs: 0 });
+  });
+
+  test("hibernates a database with no client past its idle time, and only that one", async () => {
+    const quiet = await ops.create(ctx, "quiet", { host: false });
+    const busy = await ops.create(ctx, "busy", { host: false });
+    Object.assign(s.agent(quiet.db.machine.id), { sessions: 0, idleForMs: 5_000 });
+    Object.assign(s.agent(busy.db.machine.id), { sessions: 3, idleForMs: 0 });
+    await daemon.tick();
+    expect((await database(s.client, "quiet")).machine.phase).toBe("hibernated");
+    expect((await database(s.client, "busy")).machine.phase).toBe("running");
+    expect(daemon.metrics()).toContain('bp_hibernated{db="quiet"} 1');
+    expect(daemon.metrics()).toContain('bp_client_sessions{db="busy"} 3');
+  });
+
+  test("takes a rolling point only when the WAL has moved", async () => {
+    const db = await database(s.client, "busy");
+    await s.client.machine.update(db.machine, { name: db.machine.name, labels: { ...db.machine.labels, [L.every]: "1ms" } });
+    const agent = s.agent(db.machine.id);
+    agent.lsn = "0/5000000";
+    await daemon.tick();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await daemon.tick();
+    const rolling = () => history(s.client, "busy").then((entries) => entries.filter((entry) => entry.kind === "rolling"));
+    expect(await rolling()).toHaveLength(1);
+    agent.lsn = "0/5000100";
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await daemon.tick();
+    expect((await rolling()).map((entry) => entry.lsn)).toEqual(["0/5000000", "0/5000100"]);
+  });
+
+  test("retention lets go of rolling points past their tiers, but not pinned or needed ones", async () => {
+    const db = await database(s.client, "busy");
+    await s.client.machine.update(db.machine, { name: db.machine.name, labels: { ...db.machine.labels, [L.keep]: "1m,2h" } });
+    const hour = 3_600_000;
+    const old = async (age: number, extra: Record<string, string> = {}) =>
+      s.client.machine.capture(db.machine, { labels: { [L.app]: "branchpoint", [L.db]: "busy", [L.kind]: "rolling", [L.at]: String(Date.now() - age), ...extra } });
+    const kept = await old(90 * 60_000);
+    const sameHour = await old(90 * 60_000 + 1_000);
+    const tooOld = await old(5 * hour);
+    const pinned = await old(6 * hour, { [L.pin]: "true" });
+    await daemon.retain();
+    const left = new Set((await history(s.client, "busy")).map((entry) => entry.point.id));
+    expect(left.has(kept.id)).toBe(true);
+    expect(left.has(pinned.id)).toBe(true);
+    // Two in the same hour of the hourly tier: the newer one stays.
+    expect(left.has(sameHour.id)).toBe(false);
+    expect(left.has(tooOld.id)).toBe(false);
+  });
+});

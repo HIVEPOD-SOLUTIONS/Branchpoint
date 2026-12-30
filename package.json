@@ -1,0 +1,35 @@
+{
+  "name": "branchpoint",
+  "version": "0.1.0",
+  "description": "Postgres you can fork while it runs: live branches with a hot cache, point-in-time restore and scale to zero, built on virtax.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22",
+    "bun": ">=1.2"
+  },
+  "bin": {
+    "bp": "./bin/bp"
+  },
+  "scripts": {
+    "build": "bun build src/cli.ts --target=node --outfile dist/bp.js",
+    "build:agent": "bun build agent/main.ts --compile --target=bun-linux-x64 --external pg-native --outfile dist/bp-agent",
+    "bp": "bun run build >/dev/null && ./bin/bp",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/units.test.ts test/controller.test.ts",
+    "test:pg": "BP_TEST_PG=1 bun test test/agent-pg.test.ts"
+  },
+  "dependencies": {
+    "virtax": "0.1.27",
+    "commander": "^14.0.3",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@grpc/grpc-js": "1.14.7",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.9.3"
+  }
+}

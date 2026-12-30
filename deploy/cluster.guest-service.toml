@@ -1,0 +1,13 @@
+# Add to your cluster.toml, then `virtax-install up cluster.toml`. The image is the one `bp agent-image` builds (or
+# agent/Dockerfile): push it to a registry the workers can pull from. A private image also needs registry credentials.
+#
+# The name must be the one bp's config names (agentService, "bp-agent" unless changed).
+
+[[cluster.guest_services]]
+name = "bp-agent"
+image = "ghcr.io/YOUR-USER/bp-agent:0.1.0"
+command = ["/bp-agent"]
+# before-capture: mark the WAL position in memory, so the point carries it.
+# after-start-from-point: make the forked Postgres safe (end inherited sessions, slots, subscriptions, archiving).
+# after-wake: count the wake as activity, so the database is not put back to sleep at once.
+hooks = ["before-capture", "after-start-from-point", "after-wake"]

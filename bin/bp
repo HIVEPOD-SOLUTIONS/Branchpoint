@@ -1,0 +1,12 @@
+#!/usr/bin/env sh
+# bp runs on Node 22 or later. (Not on Bun: Bun 1.2's HTTP/2 client never gives back flow-control credit, so a
+# long-lived gRPC connection to virtax stalls once 64 KiB of answers have come over it.)
+here=$(dirname "$(readlink -f "$0")")
+node=${BP_NODE:-node}
+major=$("$node" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+if [ "$major" -lt 22 ]; then
+  echo "bp needs Node 22 or later, found $("$node" -v 2>/dev/null || echo none): install it, or set BP_NODE to one" >&2
+  exit 1
+fi
+[ -f "$here/../dist/bp.js" ] || { echo "bp is not built: run \`bun run build\` in $(dirname "$here")" >&2; exit 1; }
+exec "$node" "$here/../dist/bp.js" "$@"

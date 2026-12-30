@@ -1,0 +1,22 @@
+# The Branchpoint controller as a systemd service. It runs as an ordinary user: it only calls the control API.
+#
+#   sudo cp deploy/bp-daemon.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now bp-daemon
+#   journalctl -u bp-daemon -f
+
+[Unit]
+Description=Branchpoint controller: scale to zero, rolling points, retention
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Branchpoint
+# The API and key as vx reads them; or set them with `bp init --api … --api-key …`.
+EnvironmentFile=-/home/ubuntu/.branchpoint/env
+ExecStart=/home/ubuntu/Branchpoint/bin/bp daemon --tick 5s --min-awake 60s --metrics 127.0.0.1:9187
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

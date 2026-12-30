@@ -1,0 +1,51 @@
+# virtax on one server, with Branchpoint's guest service. Based on installer/single-node.example.toml from the virtax
+# repository: replace 192.0.2.10 with your server's address (on a cloud that translates addresses, the card's own
+# address from `ip -4 addr` in `at`, blocks and addresses, and the address you ssh to in `ssh`).
+#
+#   virtax-install up deploy/single-node.toml --dry-run
+#   virtax-install up deploy/single-node.toml
+
+[release]
+url = "https://storage.googleapis.com/virtax-releases"
+version = "latest"
+
+[cluster]
+ssh = "ubuntu@192.0.2.10"
+at = "192.0.2.10"
+name_servers = ["1.1.1.1", "8.8.8.8"]
+
+# Public ports, should you want `vx port` too.
+[[cluster.ranges]]
+name = "ports"
+use = "ports"
+blocks = ["192.0.2.10/32"]
+only = [{ from = 30000, to = 32767 }]
+
+# Ports 80 and 443 of the address, for hosts: every database is <name>.<domain>:443, passed through by SNI.
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["192.0.2.10/32"]
+
+[[cluster.guest_services]]
+name = "bp-agent"
+image = "ghcr.io/YOUR-USER/bp-agent:0.1.0"
+command = ["/bp-agent"]
+hooks = ["before-capture", "after-start-from-point", "after-wake"]
+
+[cluster.worker]
+outside = "eth0"
+
+[[control]]
+name = "ctl-0"
+
+[[worker]]
+name = "worker-0"
+
+[worker.storage.pools.local]
+file = "/var/lib/virtax/pool.img"
+size = "64GiB"
+
+[[ingress]]
+name = "ingress-0"
+addresses = ["192.0.2.10"]

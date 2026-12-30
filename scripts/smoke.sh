@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# The bundled CLI, on Node, against the fake cluster in another process: every command a demo uses, end to end.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export BP_HOME; BP_HOME="$(mktemp -d)"
+export VIRTAX_API=127.0.0.1
+bun run build >/dev/null
+bun scripts/fake-cluster.ts 2>/dev/null &
+fake=$!
+trap 'kill $fake 2>/dev/null; rm -rf "$BP_HOME"' EXIT
+for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/7400) 2>/dev/null && break; sleep 0.1; done
+# The fake knows one guest service, "metrics": the agent goes by that name here.
+mkdir -p "$BP_HOME" && echo '{"agentService":"metrics"}' > "$BP_HOME/config.json"
+bp() { echo "\$ bp $*"; ./bin/bp "$@"; echo; }
+bp init --domain db.test
+bp create main --idle 30s --every 60s
+bp branch main fix-migration
+bp list
+bp point main --pin
+bp points main
+bp info fix-migration
+bp restore main --at "1s ago"
+bp hibernate fix-migration
+bp wake fix-migration
+bp rm fix-migration --yes
+bp rm main --yes
+bp list
+echo "smoke: ok"

@@ -1,0 +1,137 @@
+// A virtax control plane for the controller's tests: the SDK's own fake (`virtax/testing`), which answers at the wire
+// as control does, with an agent simulated behind its guest channel (`Inside.Call`). The fake knows one guest
+// service, "metrics", so the tests name the agent's service so.
+
+import * as grpc from "@grpc/grpc-js";
+import { connect, type Client } from "virtax";
+import { control, type Control } from "virtax/testing";
+import { METHODS, decode, type ForkReport, type QueryRequest, type Status } from "../../shared/protocol.ts";
+
+export interface SimAgent {
+  sessions: number;
+  idleForMs: number;
+  lsn: string;
+  pgUp: boolean;
+  calls: string[];
+  queries: string[];
+  configured: string | null;
+}
+
+type W = Record<string, any>;
+
+export interface Sim {
+  control: Control;
+  client: Client;
+  /** A new connection: under Bun, one connection stalls once 64 KiB of answers have come over it (Bun's HTTP/2
+   * client gives no flow-control credit back), so each test takes its own. */
+  fresh(): Promise<Client>;
+  agents: Map<string, SimAgent>;
+  agent(machine: string): SimAgent;
+  close(): Promise<void>;
+}
+
+const encoder = new TextEncoder();
+
+/** The fake control plane with the simulated agent behind it. `at` binds it where a separate process can reach it,
+ * such as 127.0.0.1:7400 for `bp` run against it (scripts/fake-cluster.ts). */
+export async function simControl(at: { port?: number; dial?: boolean } = {}): Promise<Pick<Sim, "control" | "agents" | "agent">> {
+  const agents = new Map<string, SimAgent>();
+  const agent = (machine: string) => {
+    let found = agents.get(machine);
+    if (!found) {
+      found = { sessions: 0, idleForMs: 0, lsn: "0/1000000", pgUp: true, calls: [], queries: [], configured: null };
+      agents.set(machine, found);
+    }
+    return found;
+  };
+  let ctl: Control;
+
+  const answer = (machineId: string, method: string, request: Uint8Array): unknown => {
+    const state = agent(machineId);
+    state.calls.push(method);
+    const machine: W = ctl.state["machines"].get(machineId);
+    const labels: Record<string, string> = machine?.["described"]?.["labels"] ?? machine?.["labels"] ?? {};
+    switch (method) {
+      case METHODS.status: {
+        const now = Date.now();
+        const fork: ForkReport | null = labels["bp-from"]
+          ? {
+              at: new Date(now).toISOString(), machine: machineId, from: "mch_parent", mark: { at: new Date(now).toISOString(), lsn: state.lsn, timeline: 1, clientSessions: 2, openTransactions: 1 },
+              lsn: state.lsn, ended: [{ pid: 101, user: "postgres", application: "pgbench", backendType: "client backend", state: "idle in transaction", inTransaction: true, client: "10.64.0.9" }],
+              rolledBack: 1, subscriptionsDisabled: [], slotsDropped: [], settings: {}, forkId: "fork-1", tookMs: 12, deferred: [], done: true, errors: [],
+            }
+          : null;
+        const status: Status = {
+          agent: { version: "sim", startedAt: new Date(now).toISOString(), machine: machineId, db: labels["bp-db"] ?? null, pid: 1, uptimeMs: 1 },
+          pg: state.pgUp ? { up: true, version: "PostgreSQL 18.7", lsn: state.lsn, inRecovery: false, checksums: true, ssl: true } : { up: false, error: "starting" },
+          activity: { clientSessions: state.sessions, activeQueries: 0, idleInTransaction: 0, lastSeenAt: new Date(now - state.idleForMs).toISOString(), idleForMs: state.idleForMs, transactions: 0 },
+          cache: { hit: 99, read: 1, ratio: 0.99 },
+          lastCapture: { at: new Date(now).toISOString(), lsn: state.lsn, timeline: 1, clientSessions: state.sessions, openTransactions: 0 },
+          captures: 1,
+          fork,
+          wakes: [],
+          hooks: [],
+        };
+        return status;
+      }
+      case METHODS.tls:
+        return { ssl: true, wrote: ["/var/lib/postgresql/tls/server.crt", "/var/lib/postgresql/tls/server.key"] };
+      case METHODS.query: {
+        const { sql } = decode<QueryRequest>(request);
+        state.queries.push(sql);
+        return { command: "SELECT", rowCount: 1, fields: ["ok"], rows: [{ ok: true }], ms: 1 };
+      }
+      case METHODS.stalls:
+        return { since: new Date(0).toISOString(), maxGapMs: 7, gaps: [] };
+      default:
+        throw new Error(`the simulated agent has no method ${method}`);
+    }
+  };
+
+  ctl = await control({
+    handlers: {
+      "Inside.Call": (call: any) =>
+        new Promise<void>((resolve, reject) => {
+          call.sendMetadata(new grpc.Metadata());
+          let start: W | undefined;
+          const said: Uint8Array[] = [];
+          call.on("data", (request: W) => {
+            if (request["start"]) start = request["start"];
+            else if (request["chunk"]) said.push(request["chunk"]["bytes"]);
+          });
+          call.on("end", () => {
+            try {
+              const bytes = Buffer.concat(said.map((chunk) => Buffer.from(chunk)));
+              call.write({ bytes: encoder.encode(JSON.stringify(answer(start!["machine"], start!["method"], new Uint8Array(bytes)))) });
+              resolve();
+            } catch (error) {
+              reject(error);
+            }
+          });
+        }),
+    },
+    exec: (exec) => ({ output: `ran ${exec.command.join(" ")}\n`, code: 0 }),
+    ...at,
+  });
+  return { control: ctl, agents, agent };
+}
+
+export async function sim(): Promise<Sim> {
+  const { control: ctl, agents, agent } = await simControl();
+  const made: Sim = {
+    control: ctl,
+    client: await connect({ endpoint: "127.0.0.1" }),
+    agents,
+    agent,
+    async fresh() {
+      await made.client.close();
+      made.client = await connect({ endpoint: "127.0.0.1" });
+      return made.client;
+    },
+    async close() {
+      await made.client.close();
+      await ctl.close();
+    },
+  };
+  return made;
+}

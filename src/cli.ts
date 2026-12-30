@@ -118,15 +118,16 @@ program
       check(service !== null, `the ${config.agentService} guest service is configured${service ? `: ${service.image}` : ""}`);
       check(Boolean(service?.hooks.includes("after-start-from-point")), "it is told of starts from a point");
       check(Boolean(service?.hooks.includes("before-capture")), "it is told of captures");
+      // A new disk, point or memory waits while its worker's free part of the pool is no more than the reserve. On one
+      // node the worker is handed the whole pool, which is not a fault: what counts is what no layer holds.
+      const pool = await client.cluster.pool();
       const workers = await client.node.list({ kind: "worker" });
       for (const worker of workers) {
         check(worker.health !== "dead", `worker ${worker.name}: ${formatSize(worker.memoryInUse)} of ${formatSize(worker.memoryTotal)} in use`);
-        if (worker.pool !== undefined) check((worker.poolFree ?? 0) > 0, `worker ${worker.name}: ${formatSize(worker.poolFree)} free of the ${formatSize(worker.pool)} of the pool it was handed, ${formatSize(worker.diskUnpushed)} not in the pool yet`);
+        if (worker.pool !== undefined) check((worker.poolFree ?? 0) > pool.reserve, `worker ${worker.name}: ${formatSize(worker.poolFree)} free of the ${formatSize(worker.pool)} of the pool it was handed, ${formatSize(worker.diskUnpushed)} not in the pool yet; new disks, points and memory wait at ${formatSize(pool.reserve)} or less`);
       }
-      // New layers need segments of the pool, which control hands to workers out of what it has not handed yet and does not keep for what is new.
-      const pool = await client.cluster.pool();
       for (const volume of pool.volumes) {
-        check(volume.size - volume.handed > pool.reserve, `pool ${volume.volume}: ${formatSize(volume.used)} used, ${formatSize(volume.handed)} handed to workers, of ${formatSize(volume.size)}; ${formatSize(pool.reserve)} kept for what is new`);
+        check(volume.size - volume.used > pool.reserve, `pool ${volume.volume}: ${formatSize(volume.used)} used, ${formatSize(volume.handed)} handed to workers, of ${formatSize(volume.size)}; ${formatSize(pool.reserve)} kept for what is new`);
       }
       if (config.domain) check((await client.range.list()).some((range) => range.use === "hosts"), "a range for hosts exists");
       await client.close();

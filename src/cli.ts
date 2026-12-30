@@ -119,13 +119,39 @@ program
       check(Boolean(service?.hooks.includes("after-start-from-point")), "it is told of starts from a point");
       check(Boolean(service?.hooks.includes("before-capture")), "it is told of captures");
       const workers = await client.node.list({ kind: "worker" });
-      for (const worker of workers) check(worker.health !== "dead", `worker ${worker.name}: ${formatSize(worker.memoryInUse)} of ${formatSize(worker.memoryTotal)} in use`);
+      for (const worker of workers) {
+        check(worker.health !== "dead", `worker ${worker.name}: ${formatSize(worker.memoryInUse)} of ${formatSize(worker.memoryTotal)} in use`);
+        if (worker.pool !== undefined) check((worker.poolFree ?? 0) > 0, `worker ${worker.name}: ${formatSize(worker.poolFree)} free of the ${formatSize(worker.pool)} of the pool it was handed, ${formatSize(worker.diskUnpushed)} not in the pool yet`);
+      }
+      // New layers need segments of the pool, which control hands to workers out of what it has not handed yet and does not keep for what is new.
+      const pool = await client.cluster.pool();
+      for (const volume of pool.volumes) {
+        check(volume.size - volume.handed > pool.reserve, `pool ${volume.volume}: ${formatSize(volume.used)} used, ${formatSize(volume.handed)} handed to workers, of ${formatSize(volume.size)}; ${formatSize(pool.reserve)} kept for what is new`);
+      }
       if (config.domain) check((await client.range.list()).some((range) => range.use === "hosts"), "a range for hosts exists");
       await client.close();
     } catch (error) {
       check(false, `the API answers: ${error instanceof Error ? error.message : String(error)}`);
     }
   });
+
+program
+  .command("gc")
+  .description("remove what Branchpoint left behind that nothing needs: load machines, points, disks")
+  .option("--dry-run", "say what would go, and remove nothing")
+  .action(async (options: { dryRun?: boolean }) =>
+    withCtx(async (ctx) => {
+      const used = async () => (await ctx.client.cluster.pool()).volumes.reduce((sum, volume) => sum + volume.used, 0);
+      const before = await used();
+      const gone = await ops.collectGarbage(ctx, options);
+      const verb = options.dryRun ? "would remove" : "removed";
+      for (const [what, list] of Object.entries(gone)) {
+        say(`${verb} ${list.length} ${what}`);
+        for (const item of list) say(`  ${item}`);
+      }
+      if (!options.dryRun) say(`pool used: ${formatSize(before)} before, ${formatSize(await used())} now (layers may be let go a little later)`);
+    }),
+  );
 
 program
   .command("create <name>")

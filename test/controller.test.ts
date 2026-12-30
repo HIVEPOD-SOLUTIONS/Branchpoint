@@ -332,3 +332,36 @@ describe("cleaning up after failures", () => {
     expect(disk.id).toMatch(/^dsk_/);
   });
 });
+
+describe("bp gc", () => {
+  test("removes Branchpoint's leftovers, and nothing that is needed", async () => {
+    const db = await ops.create(ctx, "collected", { host: false });
+    const branch = await ops.branch(ctx, "collected", "collected-b", { kind: "branch", host: false });
+    const orphan = await ops.capture(ctx, db.db, "torture");
+    const pinned = await ops.capture(ctx, db.db, "torture", { pin: true });
+    const manual = await ops.capture(ctx, db.db, "manual");
+    const load = await s.client.machine.create({
+      name: "bp-collected-load",
+      from: await s.client.image.oci("docker.io/library/postgres:18"),
+      command: ["sleep"],
+      args: ["infinity"],
+      labels: { [L.app]: APP, [L.load]: "collected" },
+    });
+    const spare = await s.client.disk.create({ size: 1024 ** 3, labels: { [L.app]: APP, [L.db]: "collected-half" } }, { wait: true });
+
+    const looked = await ops.collectGarbage(ctx, { dryRun: true });
+    expect(looked.machines.join()).toContain(load.id);
+    expect(looked.points.join()).toContain(orphan.history.point.id);
+    expect(looked.disks.join()).toContain(spare.id);
+    await s.client.machine.get(load.id);
+
+    const gone = await ops.collectGarbage(ctx);
+    expect(gone.points.join()).not.toContain(branch.point.point.id);
+    await expect(s.client.machine.get(load.id)).rejects.toThrow();
+    await expect(s.client.disk.get(spare.id)).rejects.toThrow();
+    const left = new Set((await history(s.client, "collected")).map((entry) => entry.point.id));
+    expect(left.has(orphan.history.point.id)).toBe(false);
+    for (const kept of [branch.point.point.id, pinned.history.point.id, manual.history.point.id]) expect(left.has(kept)).toBe(true);
+    expect((await databases(s.client)).map((each) => each.name)).toEqual(expect.arrayContaining(["collected", "collected-b"]));
+  });
+});

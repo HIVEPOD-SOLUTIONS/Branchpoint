@@ -452,6 +452,44 @@ export async function removeOrphanPoints(ctx: Ctx, db: string, kinds: readonly P
   return removed;
 }
 
+export interface Collected {
+  machines: string[];
+  points: string[];
+  disks: string[];
+}
+
+/**
+ * What Branchpoint left behind and nothing needs, removed: torture's load machines, the machines of restores that did
+ * not finish (when they no longer run), points taken for branches, torture and bench that no machine was started from
+ * or runs on (pinned ones stay), and Branchpoint's disks no machine uses (not the base disk, nor a point's own). Points
+ * and disks hold room in the storage pool. Not to be run beside a torture run or a restore.
+ */
+export async function collectGarbage(ctx: Ctx, options: { dryRun?: boolean } = {}): Promise<Collected> {
+  const { client } = ctx;
+  const collected: Collected = { machines: [], points: [], disks: [] };
+  for (const machine of await client.machine.list({ labels: { [L.app]: APP } })) {
+    const labels = machine.labels ?? {};
+    const restoring = labels[L.restoring] !== undefined && machine.phase !== "running";
+    if (!labels[L.load] && !restoring) continue;
+    collected.machines.push(`${machine.name ?? machine.id} (${machine.id})`);
+    if (options.dryRun) continue;
+    await client.machine.stop(machine.id, { force: true, wait: true }).catch(() => {});
+    await client.machine.remove(machine.id, { disks: "all" }).catch((error: unknown) => ctx.log(`${machine.id} stays: ${String(error)}`));
+  }
+  const needed = await neededPoints(client);
+  for (const entry of await history(client)) {
+    if (!["branch", "torture", "bench"].includes(entry.kind) || entry.pinned || needed.has(entry.point.id)) continue;
+    collected.points.push(`${entry.point.name ?? entry.point.id} (${entry.point.id})`);
+    if (!options.dryRun) await removePoint(ctx, entry.point).catch((error: unknown) => ctx.log(`${entry.point.id} stays: ${String(error)}`));
+  }
+  for (const disk of await client.disk.list({ labels: { [L.app]: APP }, unused: true })) {
+    if (disk.frozen || disk.labels?.[L.base] !== undefined) continue;
+    collected.disks.push(`${disk.name ?? disk.id} (${disk.id})`);
+    if (!options.dryRun) await client.disk.remove(disk).catch((error: unknown) => ctx.log(`${disk.id} stays: ${String(error)}`));
+  }
+  return collected;
+}
+
 export async function removePoint(ctx: Ctx, point: Point): Promise<void> {
   await ctx.client.point.unpin(point).catch(() => {});
   try {

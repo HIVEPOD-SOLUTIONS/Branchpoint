@@ -46,11 +46,15 @@ if sudo -n true 2>/dev/null; then ok "passwordless sudo (virtax-install needs it
 
 echo "Tools"
 sudo apt-get update -qq
-sudo apt-get install -y -qq git jq openssl curl ca-certificates gnupg docker.io >/dev/null
+# unzip: bun's installer needs it, and cloud images leave it out.
+sudo apt-get install -y -qq git jq openssl curl ca-certificates gnupg unzip docker.io >/dev/null
 sudo usermod -aG docker "$USER" || true
-ok "git, jq, openssl, curl, docker"
+ok "git, jq, openssl, curl, unzip, docker"
 
-if ! psql --version 2>/dev/null | grep -Eq ' (1[7-9]|[2-9][0-9])\.'; then
+psql17() { psql --version 2>/dev/null | grep -Eq ' (1[7-9]|[2-9][0-9])\.'; }
+# Ubuntu 26.04's own client is 18; older releases take it from the PostgreSQL project's repository.
+psql17 || sudo apt-get install -y -qq postgresql-client >/dev/null 2>&1 || true
+if ! psql17; then
   sudo install -d /usr/share/postgresql-common/pgdg
   sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
   echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(. /etc/os-release && echo "$VERSION_CODENAME")-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
@@ -59,7 +63,7 @@ fi
 ok "$(psql --version)"
 
 if ! node -v 2>/dev/null | grep -Eq '^v(2[2-9]|[3-9][0-9])\.'; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - >/dev/null
+  curl -fsSL https://deb.nodesource.com/setup_22.x | sudo bash - >/dev/null
   sudo apt-get install -y -qq nodejs >/dev/null
 fi
 ok "node $(node -v)"

@@ -8,11 +8,11 @@
 # Nested virtualization on EC2 is Intel-only (M7i, C7i, R7i, M8i, C8i, R8i and their variants), turned on at launch.
 # virtax's AWS guide tests metal only; its nightly tests run on nested Intel VMs on Google Cloud, the same mechanism.
 #
-# Settings: REGION (the CLI's, else eu-west-1), TYPE (m7i.xlarge), DISK in GiB (200), NAME (branchpoint),
+# Settings: REGION (else AWS_REGION, as CloudShell sets it, else the CLI's, else eu-west-1), TYPE (m7i.xlarge), DISK in GiB (200), NAME (branchpoint),
 # UBUNTU (26.04: its AWS kernel 7.0 has what virtax needs). The key pair NAME is made if missing, saved to
 # ~/.ssh/NAME.pem. The API port, 7400, stays closed: run bp on the instance, or through ssh -L.
 set -euo pipefail
-region=${REGION:-$(aws configure get region 2>/dev/null || true)}
+region=${REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}}
 region=${region:-eu-west-1}
 type=${TYPE:-m7i.xlarge}
 disk=${DISK:-200}
@@ -63,18 +63,24 @@ if ! aws_ ec2 describe-key-pairs --key-names "$name" >/dev/null 2>&1; then
   echo "key pair $name made, saved to $key_file"
 fi
 
-# ssh from where this runs only; hosts take 80 and 443 (every database is <name>.<domain>:443); public ports are
-# 30000-32767, TCP and UDP.
+# ssh from where this runs, and from EC2 Instance Connect (the console's Connect button, which needs no key); hosts
+# take 80 and 443 (every database is <name>.<domain>:443); public ports are 30000-32767, TCP and UDP.
 vpc=$(aws_ ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)
 group=$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$name" "Name=vpc-id,Values=$vpc" --query 'SecurityGroups[0].GroupId' --output text)
 if [ "$group" = None ]; then
   group=$(aws_ ec2 create-security-group --group-name "$name" --description "virtax for Branchpoint" --vpc-id "$vpc" --query 'GroupId' --output text)
   me=$(curl -fsS https://checkip.amazonaws.com)
   aws_ ec2 authorize-security-group-ingress --group-id "$group" --protocol tcp --port 22 --cidr "$me/32" >/dev/null
+  connect=$(aws_ ec2 describe-managed-prefix-lists --filters "Name=prefix-list-name,Values=com.amazonaws.$region.ec2-instance-connect" \
+    --query 'PrefixLists[0].PrefixListId' --output text)
+  if [ "$connect" != None ]; then
+    aws_ ec2 authorize-security-group-ingress --group-id "$group" \
+      --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,PrefixListIds=[{PrefixListId=$connect}]" >/dev/null
+  fi
   for rule in tcp:80 tcp:443 tcp:30000-32767 udp:30000-32767; do
     aws_ ec2 authorize-security-group-ingress --group-id "$group" --protocol "${rule%%:*}" --port "${rule#*:}" --cidr 0.0.0.0/0 >/dev/null
   done
-  echo "security group $group: ssh from $me, 80, 443 and 30000-32767 from anywhere"
+  echo "security group $group: ssh from $me and from EC2 Instance Connect, 80, 443 and 30000-32767 from anywhere"
 fi
 
 instance=$(aws_ ec2 run-instances --image-id "$ami" --instance-type "$type" --key-name "$name" --security-group-ids "$group" \
@@ -92,7 +98,7 @@ ip=$(aws_ ec2 describe-instances --instance-ids "$instance" --query 'Reservation
 echo
 echo "made: $name, $instance, at $ip"
 if [ "$kind" = "bare metal" ]; then echo "  a metal instance can take 20 minutes after it runs before ssh answers"; fi
-echo "  ssh:     ssh -i $key_file ubuntu@$ip"
+echo "  ssh:     ssh -i $key_file ubuntu@$ip   (from here), or the console: EC2 > Instances > $name > Connect"
 echo "  domain:  ${ip//./-}.sslip.io resolves every name under it to $ip, with no DNS to set up"
 echo "  page:    ssh -i $key_file -L 9187:127.0.0.1:9187 ubuntu@$ip   then http://127.0.0.1:9187/"
 echo "  stop it when you are done, so it costs nothing but its disk:"

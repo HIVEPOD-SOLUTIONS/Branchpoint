@@ -65,10 +65,14 @@ runs. `bp bench main` and `bp torture` write these tables to `bench/results/`.
 | Hibernate / wake (API) | 789 ms / 434 ms | 1.15 s / 439 ms | 10 |
 | **Wake on connect**: hibernated → `SELECT 1` through the `--wakes` host, direct TLS | **562 ms** | 650 ms | 10 |
 | The same through `bp proxy` / connecting when awake | 510 ms / 33 ms | 3.09 s / 38 ms | 10 |
-| **Forks under pgbench load verified clean** (invariant and `pg_amcheck`) | **100 / 100** | | 100 |
+| **Forks under pgbench load verified clean** (invariant and `pg_amcheck`), pgbench in the database's machine | **100 / 100** | | 100 |
 | Under that load (8 clients, scale 10): parent held still during a capture | 262 ms | 380 ms | 100 |
 | Under that load: capture call / capture → branch safe to use | 8.70 ms / 2.85 s | 11.3 ms / 6.32 s | 100 |
 | Under that load: the agent making the fork safe (ending sessions and waiting for them to go) | 669 ms | 925 ms | 100 |
+| **Forks verified clean, pgbench in a machine of its own over the network** | **93 / 93 checked** | | 95 |
+| Under that load: inherited sessions the agent ended, per fork | **9 of 9** | | 93 |
+| Under that load: in-flight transactions rolled back in the forks | 524 in all, at least one in every fork | | 93 |
+| Under that load: parent held still during a capture | 278 ms | | 94 |
 
 The **cold copy** is the honest baseline: a machine booted from a copy of the *same point's disk*, without its memory.
 That is what storage-level branching gives. Both measure the same data at the same instant.
@@ -90,6 +94,12 @@ What the numbers say:
 * **Under load a branch takes longer.** With eight pgbench clients writing, a branch was safe to use in 2.85 s
   (median): the parent is held still for about 260 ms during the capture, and the agent waits for each ended session
   to exit, its transaction rolled back, before it hands the branch over. All 100 such forks passed both checks.
+* **The fork-safety agent does its job with real clients.** With pgbench in a machine of its own, its clients'
+  sessions are ones a fork inherits but whose clients never reach it. In every one of the 93 forks checked, the agent
+  ended all 9 inherited sessions, and Postgres rolled back 524 transactions caught mid-flight, at least one per fork.
+  Every fork still passed the invariant and `pg_amcheck`. That run stopped at fork 95, not on a failed check: fork
+  94's agent did not answer in time, so it could not be checked, and fork 95's point never became ready because
+  virtax's storage stalled ([finding 6](#findings-about-virtax)).
 * **Memory is shared.** Five branches of a 1 GiB machine added nothing measurable to the worker while idle, and 60 MiB
   each after 10 s of pgbench writes.
 
@@ -171,8 +181,12 @@ for the hook.
 
 ## Proof: forks under write load
 
-`bp torture main --forks 100` runs pgbench (8 clients, TPC-B-like) against the database **inside its machine** and
-forks it again and again while it writes. Every fork is checked three ways:
+`bp torture main --forks 100` runs pgbench (8 clients, TPC-B-like) against the database and forks it again and again
+while it writes. By default pgbench runs in **a machine of its own** on Branchpoint's network and connects to the
+database's address with its password, as real clients do. A fork inherits their sessions, but their packets keep
+going to the parent, so the agent has to end them. `--load inside` runs pgbench in the database's own machine
+instead: a fork then carries a copy of pgbench too, which init may stop before the agent's hook runs, so Postgres
+rolls those sessions back itself. Every fork is checked three ways:
 
 1. **Logical invariant.** pgbench's transaction adds one delta to an account, a teller and a branch, and logs it in
    `pgbench_history`, all in one transaction. In any consistent state,
@@ -237,6 +251,14 @@ Things learned building this, worth knowing for anyone building on virtax:
    answers at the advertised one.
 5. **A machine from a point needs its devices given again**, the same names (`devices do not line up` otherwise).
    Its agent is configured again with the new machine's id before `after-start-from-point`.
+6. **The storage pool can run out of room to hand out, and a point then waits forever.** After a day of benchmarks
+   and two torture runs, about 200 forks with each point made and removed again, control counted 47.6 GiB of the
+   single node's 64 GiB pool as used and all 64 GiB as handed to the one worker, with 16 GiB kept back for what is
+   new. The worker counted 16.4 GiB free. A torture fork's point then never became ready: the worker log repeated
+   `no segment granted` for one layer of the disk being copied, and since virtax's own waits have no limit, the copy
+   would have waited forever. Branchpoint gives up after 180 s and says what the point is doing. Removing that point
+   (`bp gc`) stopped the loop, and new points became ready again shortly after. Removing points gave back little
+   (48.0 → 47.4 GiB). `bp doctor` now shows the pool, and `bp gc` lets go of what Branchpoint left behind.
 
 ## Run it
 

@@ -183,6 +183,8 @@ export class Agent {
     const inherited = this.client;
     this.client = null;
     this.connecting = null;
+    // A query the parent had in flight on it came along too: the queue starts afresh rather than wait behind it.
+    this.turn = Promise.resolve();
     inherited?.end().catch(() => {});
     this.stalls = [];
     this.lastSeenAt = Date.now();
@@ -389,18 +391,24 @@ export class Agent {
     try {
       if (client !== this.client) return await client.query(sql, params);
       // One query at a time on the shared connection: the sampler, the hooks and the controller's calls take turns.
-      const turn = this.turn.then(() => client.query(sql, params));
+      // One that does not answer would hold every later one up, so after a while its connection is dropped.
+      const turn = this.turn.then(() => answerWithin(client.query(sql, params), SHARED_QUERY_MS, () => this.drop(client)));
       this.turn = turn.catch(() => {});
       return await turn;
     } catch (error) {
       // A broken connection is dropped, and the next call takes a new one.
-      if (client === this.client && isConnectionError(error)) {
-        this.client = null;
-        this.connecting = null;
-        client.end().catch(() => {});
-      }
+      if (client === this.client && isConnectionError(error)) this.drop(client);
       throw error;
     }
+  }
+
+  private drop(client: pg.Client): void {
+    if (this.client === client) {
+      this.client = null;
+      this.connecting = null;
+      this.turn = Promise.resolve();
+    }
+    client.end().catch(() => {});
   }
 
   /** The agent's own long-lived connection to the default database. */
@@ -442,6 +450,21 @@ export class Agent {
     await client.connect();
     return client;
   }
+}
+
+/** The longest a query on the shared connection may take before the connection is given up: the server cancels a
+ * statement after 30 s (statement_timeout), so this is for a connection that answers nothing at all. */
+const SHARED_QUERY_MS = 35_000;
+
+function answerWithin<T>(work: Promise<T>, ms: number, onTimeout: () => void): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      onTimeout();
+      reject(new Error(`no answer from Postgres within ${ms / 1000} s: the connection was given up`));
+    }, ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
 function round(value: number): number {

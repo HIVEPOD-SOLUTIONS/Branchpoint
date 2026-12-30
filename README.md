@@ -84,8 +84,8 @@ flowchart LR
 * **One machine per database.** The official `postgres:18` image runs as a virtax OCI machine. Its data lives on the
   boot disk (see [findings](#findings-about-virtax)), a copy-on-write copy of one shared base disk made from the
   image, grown to the size asked for.
-* **`bp-agent`**, a virtax *guest service*, runs inside every database machine. It is a single binary (Bun,
-  compiled) that init starts beside Postgres, configures with the database's name, and tells of three moments:
+* **`bp-agent`**, a virtax *guest service*, runs inside every database machine: Node 22 and one bundled file, in
+  an image of their own. init starts it beside Postgres, configures it with the database's name, and tells it of three moments:
   `before-capture`, `after-start-from-point` and `after-wake`. It also samples `pg_stat_activity` every second and
   answers the controller over the guest channel (`client.machine.service(m, "bp-agent").unary(...)`).
 * **`bp`** is the CLI and the controller: TypeScript on the official SDK (`virtax` on npm), run on Node 22.
@@ -181,17 +181,26 @@ virtax hibernates on request and leaves "idle" to you. Branchpoint's answer:
 
 Things learned building this, worth knowing for anyone building on virtax:
 
-1. **The TypeScript SDK stalls under Bun after 64 KiB.** Bun 1.2.22's HTTP/2 *client* never returns
-   connection-level flow-control credit, so once 64 KiB of answers have come over one connection, every later call
-   hangs. A daemon polling agents stops after about an hour. Node 22 is unaffected (reproduced with the SDK's own
-   fake control plane: Bun stops at call 64 with 1 KB answers; Node passes 400 calls). Bun's HTTP/2 *server* is fine,
-   so the agent stays on Bun. The controller is bundled for Node (`bun run build` → `dist/bp.js`).
+1. **gRPC over Bun's HTTP/2 breaks on both ends.** As a *client*, Bun 1.2.22 never gives back connection-level
+   flow-control credit, so once 64 KiB of answers have come over one connection, every later call hangs. With the
+   SDK's own fake control plane, Bun stops at call 64 with 1 KB answers, and a daemon polling agents would stop
+   after about an hour. As a *server*, Bun sends frames that Node's HTTP/2 client counts as invalid, and Node drops
+   the connection about every 500 calls (3993 of 4000 calls answered). Node 22 passes both (400/400 and 4000/4000).
+   So everything that speaks gRPC runs on Node 22, and Bun is only the build tool: the controller is bundled to
+   `dist/bp.js` and the agent to `dist/bp-agent.js`. The agent on Node answers 4000 of 4000 calls over one
+   connection from a Node client (`bun run soak:agent`). Both are worth knowing for anyone using the SDK, whose
+   package advertises Bun support.
 2. **init does not format an empty disk.** A block device needs a file system already (`holds no file system init
    knows`), but init *grows* ext4 online to the disk's size. So Postgres keeps its data on the boot disk, made from
    the image and grown. One disk per database also makes a point a single consistent unit.
-3. **Guest services are not chrooted.** init runs the service's binary from its image directory but in the
-   machine's root, so it uses the machine's C library: a glibc build for `postgres:18` (Debian).
-4. **A machine from a point needs its devices given again**, the same names (`devices do not line up` otherwise).
+3. **Guest services are not chrooted.** init runs the service's command from its image directory but in the
+   machine's root, so the binary uses the machine's C and C++ libraries (`postgres:18`, Debian, has them). The
+   command's first word is found in the image (`/node`), and its other words are taken as given, from the image's
+   directory (`bp-agent.js`).
+4. **A bare address is one control node's.** Given an IP, the SDK asks the cluster for its control nodes and dials
+   the address it is told. A test cluster on another address must advertise its own, or callers end up on whatever
+   answers at the advertised one.
+5. **A machine from a point needs its devices given again**, the same names (`devices do not line up` otherwise).
    Its agent is configured again with the new machine's id before `after-start-from-point`.
 
 ## Run it
@@ -250,8 +259,9 @@ with `vx` all show up. [`deploy/bp-daemon.service`](deploy/bp-daemon.service) ru
 |---|---|---|
 | Pure logic | retention tiers, idle policy, durations/moments, stats | `bun run test` |
 | Controller | create, branch, branch of branch, points, restore with host cut-over, hibernate/wake, remove, daemon (idle → hibernate, rolling points only on WAL change, retention, the family tree and events it reports, its HTTP routes and the status page's script), all through the real SDK against **virtax's own fake control plane** with a simulated agent behind its guest channel | `bun run test` |
-| Agent | the **compiled binary** inside a **real `postgres:18`** container, environment cleared, driven over its socket with init's own `Configure` and `Hook` calls. A hand-made fork (sessions holding a row lock, a running query, a subscription with its slot, archiving, a synchronous standby that never comes) is checked hazard by hazard, plus TLS with `sslnegotiation=direct`, stall detection and wake | `bun run test:pg` |
-| CLI | the Node bundle, end to end, against the fake cluster in another process | `scripts/smoke.sh` |
+| Agent | **Node and the bundled agent** inside a **real `postgres:18`** container, started as init starts it (from its directory, environment cleared), driven over its socket with init's own `Configure` and `Hook` calls. A hand-made fork (sessions holding a row lock, a running query, a subscription with its slot, archiving, a synchronous standby that never comes) is checked hazard by hazard, plus TLS with `sslnegotiation=direct`, stall detection and wake | `bun run test:pg` |
+| Agent, long-lived | 4000 status calls over one connection from a Node HTTP/2 client, which drops a connection whose peer sends invalid frames | `bun run soak:agent` |
+| CLI | the Node bundle, end to end, against the fake cluster (on Node) in another process | `scripts/smoke.sh` |
 | Real cluster | the four risks, then the torture test and benchmarks | `scripts/day1.sh`, `bp torture`, `bp bench` |
 
 ## Limits, honestly

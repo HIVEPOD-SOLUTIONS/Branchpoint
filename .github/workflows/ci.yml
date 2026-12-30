@@ -18,7 +18,9 @@ jobs:
       - run: bun run typecheck
       # The controller against virtax's own fake control plane, and the pure logic.
       - run: bun run test
-      # The agent binary inside postgres:18, driven over its socket as virtax's init drives it.
-      - run: bun run build:agent && bun run test:pg
+      # The agent, on Node, inside postgres:18, driven over its socket as virtax's init drives it.
+      - run: BP_NODE=$(which node) bun run test:pg
+      # 4000 calls over one connection from Node's strict HTTP/2 client.
+      - run: BP_NODE=$(which node) bun run soak:agent
       # The Node bundle, end to end against the fake cluster in another process.
       - run: BP_NODE=$(which node) ./scripts/smoke.sh

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepares an Ubuntu server for virtax and Branchpoint. Run it on the server, as a user with sudo.
-# It checks what virtax needs (KVM, kernel 6.17+) and installs the tools: git, jq, openssl, docker, Node 22, Bun,
-# psql 18 (17+ is needed for sslnegotiation=direct) and vx.
+# It checks what virtax needs (KVM, kernel 6.17+) and installs the tools: git, jq, openssl, docker, Node 22 (bp and
+# its agent run on it), Bun (it builds them), psql 18 (17+ is needed for sslnegotiation=direct) and vx.
 set -euo pipefail
 
 ok() { printf '  \033[32mok\033[0m    %s\n' "$*"; }

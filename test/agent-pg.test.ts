@@ -1,4 +1,4 @@
-// The agent as virtax runs it: the compiled binary, started inside a postgres:18 machine's root with its environment
+// The agent as virtax runs it: Node and the bundled agent, started inside a postgres:18 machine's root with its environment
 // cleared, reached on its socket with init's own Configure and Hook calls. Docker stands in for the machine.
 //
 // A fork cannot be made outside virtax, so the test builds what a fork inherits by hand, in the one Postgres: client
@@ -6,7 +6,8 @@
 // subscription with its slot, WAL archiving and a synchronous standby that never connects. Then it tells the agent of a
 // start from a point, as init does in a forked machine, and checks that every one of them is dealt with.
 //
-// Run with `bun run test:pg` (needs docker and dist/bp-agent from `bun run build:agent`).
+// Run with `bun run test:pg`: it needs docker, and Node 22 or later as `node` or in BP_NODE, whose binary is put in the
+// container as the image would put it.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
@@ -20,7 +21,15 @@ import { GuestSocket } from "./helpers/guest.ts";
 const enabled = process.env["BP_TEST_PG"] === "1";
 const name = `bp-agent-test-${process.pid}`;
 const root = resolve(import.meta.dir, "..");
-const binary = join(root, "dist", "bp-agent");
+const bundle = join(root, "dist", "bp-agent.js");
+
+/** The Node binary the image would carry: BP_NODE, or the `node` on the PATH, of 22 or later. */
+function nodeBinary(): string {
+  const node = process.env["BP_NODE"] ?? execFileSync("sh", ["-c", "command -v node"], { encoding: "utf8" }).trim();
+  const major = Number(execFileSync(node, ["-p", "process.versions.node.split('.')[0]"], { encoding: "utf8" }).trim());
+  if (major < 22) throw new Error(`${node} is Node ${major}: the agent needs 22 or later; set BP_NODE to one`);
+  return node;
+}
 
 let dir = "";
 let port = 0;
@@ -42,12 +51,13 @@ async function status(): Promise<Status> {
 
 describe.skipIf(!enabled)("bp-agent inside postgres:18", () => {
   beforeAll(async () => {
-    if (!existsSync(binary)) execFileSync("bun", ["run", "build:agent"], { cwd: root, stdio: "inherit" });
+    execFileSync("bun", ["run", "build:agent"], { cwd: root, stdio: "ignore" });
+    const node = nodeBinary();
     dir = mkdtempSync(join(tmpdir(), "bp-agent-"));
     execFileSync("chmod", ["777", dir]);
     docker(
       "run", "-d", "--name", name, "-e", "POSTGRES_PASSWORD=test", "-p", "127.0.0.1::5432",
-      "-v", `${join(root, "dist")}:/bp:ro`, "-v", `${dir}:/run/bp-test`,
+      "-v", `${bundle}:/svc/bp-agent.js:ro`, "-v", `${node}:/svc/node:ro`, "-v", `${dir}:/run/bp-test`,
       "postgres:18", "postgres", "-c", "wal_level=logical", "-c", "archive_mode=on", "-c", "archive_command=true",
     );
     for (let tries = 0; ; tries += 1) {
@@ -63,8 +73,8 @@ describe.skipIf(!enabled)("bp-agent inside postgres:18", () => {
         await sleep(500);
       }
     }
-    // As init runs it: environment cleared but for PATH, the socket's path last.
-    docker("exec", "-d", name, "sh", "-c", "exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bp/bp-agent /run/bp-test/agent.sock 2>>/run/bp-test/agent.log");
+    // As init runs it: from the image's directory, environment cleared but for PATH, the socket's path last.
+    docker("exec", "-d", name, "sh", "-c", "cd /svc && exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ./node bp-agent.js /run/bp-test/agent.sock 2>>/run/bp-test/agent.log");
     for (let tries = 0; !existsSync(join(dir, "agent.sock")); tries += 1) {
       if (tries > 100) throw new Error(`the agent did not start: ${readFileSync(join(dir, "agent.log"), "utf8")}`);
       await sleep(100);

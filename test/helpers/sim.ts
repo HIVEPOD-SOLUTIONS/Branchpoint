@@ -34,7 +34,7 @@ const encoder = new TextEncoder();
 
 /** The fake control plane with the simulated agent behind it. `at` binds it where a separate process can reach it,
  * such as 127.0.0.1:7400 for `bp` run against it (scripts/fake-cluster.ts). */
-export async function simControl(at: { port?: number; dial?: boolean; lively?: boolean } = {}): Promise<Pick<Sim, "control" | "agents" | "agent">> {
+export async function simControl(at: { address?: string; port?: number; dial?: boolean; lively?: boolean } = {}): Promise<Pick<Sim, "control" | "agents" | "agent">> {
   const { lively, ...bind } = at;
   const agents = new Map<string, SimAgent>();
   const agent = (machine: string) => {
@@ -134,6 +134,9 @@ export async function simControl(at: { port?: number; dial?: boolean; lively?: b
     exec: (exec) => ({ output: `ran ${exec.command.join(" ")}\n`, code: 0 }),
     ...bind,
   });
+  // The SDK takes a bare address as one control node's, asks the cluster for its control nodes and dials the one it
+  // is told of: a fake on another address must say its own, or callers are handed to whatever answers on 127.0.0.1.
+  if (bind.address) for (const node of ctl.state["controls"] as W[]) node["at"] = bind.address;
   return { control: ctl, agents, agent };
 }
 

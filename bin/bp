@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # bp runs on Node 22 or later. (Not on Bun: Bun 1.2's HTTP/2 client never gives back flow-control credit, so a
-# long-lived gRPC connection to virtax stalls once 64 KiB of answers have come over it.)
+# long-lived gRPC connection to virtax stalls once 64 KiB of answers have come over it. See the README's findings.)
 here=$(dirname "$(readlink -f "$0")")
 node=${BP_NODE:-node}
 major=$("$node" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)

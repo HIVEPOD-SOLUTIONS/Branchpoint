@@ -30,7 +30,8 @@ blocks = ["192.0.2.10/32"]
 [[cluster.guest_services]]
 name = "bp-agent"
 image = "ghcr.io/YOUR-USER/bp-agent:0.1.0"
-command = ["/bp-agent"]
+# init runs it from the image's directory: /node is the image's node, and bp-agent.js is found beside it.
+command = ["/node", "bp-agent.js"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [cluster.worker]

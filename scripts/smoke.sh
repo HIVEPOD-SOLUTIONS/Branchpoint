@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
 # The bundled CLI, on Node, against the fake cluster in another process: every command a demo uses, end to end.
+# The fake binds ADDRESS:7400, 127.0.0.2 unless given, so a status demo on 127.0.0.1 can run meanwhile.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+address=${ADDRESS:-127.0.0.2}
+node=${BP_NODE:-node}
 export BP_HOME; BP_HOME="$(mktemp -d)"
-export VIRTAX_API=127.0.0.1
-if (exec 3<>/dev/tcp/127.0.0.1/7400) 2>/dev/null; then
-  echo "smoke: port 7400 is taken (a fake cluster from scripts/status-demo.sh?): stop it first" >&2
+export VIRTAX_API=$address
+trap 'rm -rf "$BP_HOME"' EXIT
+if (exec 3<>"/dev/tcp/$address/7400") 2>/dev/null; then
+  echo "smoke: $address:7400 is taken: stop what runs there, or set ADDRESS to another loopback address" >&2
   exit 1
 fi
-bun run build >/dev/null
-bun scripts/fake-cluster.ts 2>/dev/null &
+bun run build >/dev/null && bun run build:fake >/dev/null
+ADDRESS=$address "$node" dist/fake-cluster.js 2>/dev/null &
 fake=$!
 trap 'kill $fake 2>/dev/null; rm -rf "$BP_HOME"' EXIT
-for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/7400) 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do (exec 3<>"/dev/tcp/$address/7400") 2>/dev/null && break; sleep 0.1; done
 # The fake knows one guest service, "metrics": the agent goes by that name here.
 mkdir -p "$BP_HOME" && echo '{"agentService":"metrics"}' > "$BP_HOME/config.json"
 bp() { echo "\$ bp $*"; ./bin/bp "$@"; echo; }

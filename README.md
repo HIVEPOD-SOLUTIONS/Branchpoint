@@ -66,6 +66,9 @@ runs. `bp bench main` and `bp torture` write these tables to `bench/results/`.
 | **Wake on connect**: hibernated → `SELECT 1` through the `--wakes` host, direct TLS | **562 ms** | 650 ms | 10 |
 | The same through `bp proxy` / connecting when awake | 510 ms / 33 ms | 3.09 s / 38 ms | 10 |
 | **Forks under pgbench load verified clean** (invariant and `pg_amcheck`) | **100 / 100** | | 100 |
+| Under that load (8 clients, scale 10): parent held still during a capture | 262 ms | 380 ms | 100 |
+| Under that load: capture call / capture → branch safe to use | 8.70 ms / 2.85 s | 11.3 ms / 6.32 s | 100 |
+| Under that load: the agent making the fork safe (ending sessions and waiting for them to go) | 669 ms | 925 ms | 100 |
 
 The **cold copy** is the honest baseline: a machine booted from a copy of the *same point's disk*, without its memory.
 That is what storage-level branching gives. Both measure the same data at the same instant.
@@ -84,6 +87,9 @@ What the numbers say:
 * **After the first touch the branch keeps the parent's cache.** The same scan again: 125 ms on the branch, 180 ms on
   the cold copy. A sequential scan of a table larger than a quarter of `shared_buffers` keeps only a small ring of
   buffers, so the cold copy reads again where the branch has every page.
+* **Under load a branch takes longer.** With eight pgbench clients writing, a branch was safe to use in 2.85 s
+  (median): the parent is held still for about 260 ms during the capture, and the agent waits for each ended session
+  to exit, its transaction rolled back, before it hands the branch over. All 100 such forks passed both checks.
 * **Memory is shared.** Five branches of a 1 GiB machine added nothing measurable to the worker while idle, and 60 MiB
   each after 10 s of pgbench writes.
 

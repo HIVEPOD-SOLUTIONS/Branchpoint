@@ -150,6 +150,23 @@ export async function relabel<T extends Machine | Point>(
   return (thing.id.startsWith("pnt_") ? client.point.update(thing.id as Point["id"], described) : client.machine.update(thing.id as Machine["id"], described)) as Promise<T>;
 }
 
+/** How long Branchpoint waits for virtax, whose own waits have no limit: a machine to run, a disk or a point to be ready. */
+export const WAIT_MS = 180_000;
+
+/** Waits until a machine runs, at most `ms`. When it gives up, it says what virtax says of the machine: its phase,
+ * why it waits (no room on a worker, say), or why a start was called off. */
+export async function runningWithin<T extends Machine>(client: Client, machine: T, ms = WAIT_MS): Promise<T> {
+  const signal = AbortSignal.timeout(ms);
+  try {
+    return (await client.machine.until(machine, "running", { signal })) as T;
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    const now = await client.machine.get(machine.id).catch(() => null);
+    const said = now ? `: it is ${now.phase}${now.waiting ? `, ${now.waiting}` : ""}${now.calledOff ? `; its ${now.calledOff.doing} was called off: ${now.calledOff.why}` : ""}` : "";
+    throw new Error(`${machine.name ?? machine.id} did not run within ${Math.round(ms / 1000)} s${said}`);
+  }
+}
+
 /**
  * A copy of a point's boot disk. It is asked for at once: on the worker the point was taken on, the point can start
  * machines before all of it is in the pool. When the cluster wants the point whole first ("it is still being made"),
@@ -158,12 +175,22 @@ export async function relabel<T extends Machine | Point>(
 export async function copyBootDisk(client: Client, point: Point, name: string, labels: Record<string, string>): Promise<Disk> {
   const boot = point.disks["boot"];
   if (!boot) throw new Error(`${point.id} has no boot disk`);
+  const signal = AbortSignal.timeout(WAIT_MS);
+  const limited = async <R>(work: () => Promise<R>): Promise<R> => {
+    try {
+      return await work();
+    } catch (error) {
+      if (!signal.aborted) throw error;
+      const now = await client.point.get(point.id).catch(() => null);
+      throw new Error(`the copy of ${point.id}'s disk was not ready within ${WAIT_MS / 1000} s${now ? `: the point is ${now.failed ? `failed, ${now.failed}` : now.ready ? "ready" : "still being kept"}` : ""}`);
+    }
+  };
   try {
-    return await client.disk.copy(boot, { name, labels }, { wait: true });
+    return await limited(() => client.disk.copy(boot, { name, labels }, { wait: true, signal }));
   } catch (error) {
     if (!failed(error, "conflict")) throw error;
-    await client.waitForReady(point);
-    return client.disk.copy(boot, { name, labels }, { wait: true });
+    await limited(() => client.waitForReady(point, { signal }));
+    return limited(() => client.disk.copy(boot, { name, labels }, { wait: true, signal }));
   }
 }
 

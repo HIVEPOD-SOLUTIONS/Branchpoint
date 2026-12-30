@@ -9,7 +9,7 @@ import { Daemon } from "../src/daemon.ts";
 import { bench } from "../src/bench.ts";
 import { torture } from "../src/torture.ts";
 import * as ops from "../src/ops.ts";
-import { L, database, databases, history, hostsOf } from "../src/vx.ts";
+import { APP, L, database, databases, history, hostsOf, runningWithin } from "../src/vx.ts";
 import { sim, type Sim } from "./helpers/sim.ts";
 
 let s: Sim;
@@ -296,4 +296,39 @@ describe("the benchmarks", () => {
     expect(readdirSync(out).filter((file) => file.endsWith(".md"))).toHaveLength(1);
     rmSync(out, { recursive: true, force: true });
   }, 30_000);
+});
+
+describe("cleaning up after failures", () => {
+  test("a machine that does not run gives up in time, and says why", async () => {
+    const stuck = {
+      machine: {
+        until: (_machine: unknown, _phase: string, options: { signal: AbortSignal }) =>
+          new Promise((_resolve, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason))),
+        get: async () => ({ phase: "stopped", waiting: "no worker has room for 2 processors" }),
+      },
+    };
+    const started = performance.now();
+    await expect(runningWithin(stuck as never, { id: "mch_stuck", name: "bp-stuck" } as never, 50)).rejects.toThrow(
+      "bp-stuck did not run within 0 s: it is stopped, no worker has room for 2 processors",
+    );
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
+  test("leftovers of a half-made branch and points nothing needs are let go", async () => {
+    const db = await ops.create(ctx, "leftovers", { host: false });
+    const kept = await ops.branch(ctx, "leftovers", "leftovers-b", { kind: "torture", host: false });
+    const orphan = await ops.capture(ctx, db.db, "torture");
+    const manual = await ops.capture(ctx, db.db, "manual");
+    const disk = await s.client.disk.create({ size: 1024 ** 3, labels: { [L.app]: APP, [L.db]: "leftovers-half" } }, { wait: true });
+
+    await ops.removeLeftovers(ctx, "leftovers-half");
+    expect(await s.client.disk.list({ labels: { [L.db]: "leftovers-half" } })).toHaveLength(0);
+    expect(await ops.removeOrphanPoints(ctx, "leftovers", ["torture"])).toBe(1);
+    const left = new Set((await history(s.client, "leftovers")).map((entry) => entry.point.id));
+    expect(left.has(orphan.history.point.id)).toBe(false);
+    // The point a running branch started from stays, and so do kinds not asked for.
+    expect(left.has(kept.point.point.id)).toBe(true);
+    expect(left.has(manual.history.point.id)).toBe(true);
+    expect(disk.id).toMatch(/^dsk_/);
+  });
 });

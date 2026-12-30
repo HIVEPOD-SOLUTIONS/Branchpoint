@@ -18,9 +18,9 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { NetworkId, OciMachine, Process } from "virtax";
-import { branch, password, remove, type Ctx, type Timings } from "./ops.ts";
+import { branch, password, remove, removeLeftovers, removeOrphanPoints, type Ctx, type Timings } from "./ops.ts";
 import { markdownTable, ms, summarize } from "./stats.ts";
-import { APP, L, NET, baseDisk, database, machineName, type Database } from "./vx.ts";
+import { APP, L, NET, baseDisk, database, machineName, runningWithin, type Database } from "./vx.ts";
 
 /** Where pgbench runs: in a machine of its own, over the network, or in the database's own machine, on loopback. */
 export type LoadPlace = "outside" | "inside";
@@ -171,7 +171,7 @@ async function loadOutside(ctx: Ctx, db: Database, clients: number): Promise<Loa
     devices: [client.machine.device.net({ name: NET, network: config.network as NetworkId })],
     labels: { [L.app]: APP, [L.load]: db.name },
   })) as OciMachine;
-  machine = (await client.machine.until(machine, "running")) as OciMachine;
+  machine = await runningWithin(client, machine);
   const now = await client.machine.get(machine);
   if (now.phase !== "running") {
     await retire(machine);
@@ -192,6 +192,8 @@ async function loadOutside(ctx: Ctx, db: Database, clients: number): Promise<Loa
 export async function torture(ctx: Ctx, name: string, options: TortureOptions, onFork: (check: ForkCheck) => void = () => {}): Promise<TortureReport> {
   const parent = await database(ctx.client, name);
   const startedAt = new Date();
+  const orphans = await removeOrphanPoints(ctx, name, ["torture"]);
+  if (orphans > 0) ctx.log(`let go of ${orphans} point${orphans === 1 ? "" : "s"} an earlier run left`);
   if (options.init || !(await hasPgbench(ctx, parent))) {
     ctx.log(`pgbench -i -s ${options.scale}`);
     await pgbenchInit(ctx, parent, options.scale);
@@ -231,6 +233,11 @@ export async function torture(ctx: Ctx, name: string, options: TortureOptions, o
       } catch (error) {
         check.error = error instanceof Error ? error.message : String(error);
         check.ok = false;
+        // What the failed fork left would take the next one's room: its branch, its disk, its point.
+        if (!options.keep) {
+          await removeLeftovers(ctx, child);
+          await removeOrphanPoints(ctx, name, ["torture"]);
+        }
       }
       forks.push(check);
       onFork(check);

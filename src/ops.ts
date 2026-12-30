@@ -24,6 +24,7 @@ import {
   pointName,
   relabel,
   resumeFrom,
+  runningWithin,
   toHistory,
   until,
   validName,
@@ -140,7 +141,7 @@ export async function create(ctx: Ctx, name: string, options: CreateOptions = {}
     devices: [client.machine.device.net({ name: NET, network: network(ctx) })],
     labels,
   });
-  machine = (await client.machine.until(machine, "running")) as OciMachine;
+  machine = await runningWithin(client, machine);
   clock.lap("machine");
 
   ctx.log("waiting for postgres (initdb runs on the first boot)");
@@ -315,7 +316,7 @@ export async function branch(ctx: Ctx, parentName: string, name: string, options
     devices: [client.machine.device.net({ name: NET, network: network(ctx) })],
     labels,
   })) as OciMachine;
-  machine = (await client.machine.until(machine, "running")) as OciMachine;
+  machine = await runningWithin(client, machine);
   clock.lap("start");
 
   const fork = await waitForFork(ctx, machine);
@@ -364,7 +365,7 @@ export async function restore(ctx: Ctx, name: string, target: { point?: string; 
     devices: [client.machine.device.net({ name: NET, network: network(ctx) })],
     labels: { ...kept, [L.restoring]: name, [L.from]: point.point.id },
   })) as OciMachine;
-  machine = (await client.machine.until(machine, "running")) as OciMachine;
+  machine = await runningWithin(client, machine);
   clock.lap("start");
   const fork = await waitForFork(ctx, machine);
   machine = await client.machine.configureService(machine, config.agentService, agentConfig(name));
@@ -428,6 +429,27 @@ export async function remove(ctx: Ctx, name: string, options: { keepPoints?: boo
     if (loadCredentials()[db.root] !== undefined) saveCredential(db.root, undefined);
   }
   return { points, branches };
+}
+
+/** What a run that failed half way left of a database it was making: its machine with its disks, or its disks
+ * alone when no machine was made. */
+export async function removeLeftovers(ctx: Ctx, name: string): Promise<void> {
+  await remove(ctx, name).catch(() => {});
+  for (const disk of await ctx.client.disk.list({ labels: { [L.app]: APP, [L.db]: name } }).catch(() => [])) {
+    await ctx.client.disk.remove(disk).catch(() => {});
+  }
+}
+
+/** Points of these kinds that no machine was started from, or still runs on: a branch that failed before its machine
+ * ran leaves its point behind, and points hold room in the pool. */
+export async function removeOrphanPoints(ctx: Ctx, db: string, kinds: readonly PointKind[]): Promise<number> {
+  const needed = await neededPoints(ctx.client);
+  let removed = 0;
+  for (const entry of await history(ctx.client, db)) {
+    if (!kinds.includes(entry.kind) || needed.has(entry.point.id)) continue;
+    await removePoint(ctx, entry.point).then(() => (removed += 1), () => {});
+  }
+  return removed;
 }
 
 export async function removePoint(ctx: Ctx, point: Point): Promise<void> {

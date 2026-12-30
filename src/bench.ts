@@ -17,12 +17,12 @@ import pg from "pg";
 import type { NetworkId, OciMachine, PointId } from "virtax";
 import type { ProbeResult } from "../shared/protocol.ts";
 import { vmmMemory } from "./hostmem.ts";
-import { branch, capture, password, remove, removePoint, restore, waitForPostgres, type Ctx } from "./ops.ts";
+import { branch, capture, password, remove, removeLeftovers, removeOrphanPoints, removePoint, restore, waitForPostgres, type Ctx } from "./ops.ts";
 import { proxy } from "./proxy.ts";
 import { markdownTable, ms, summarize } from "./stats.ts";
 import { hasPgbench, pgbenchInit, type TortureReport } from "./torture.ts";
 import { formatSize } from "./units.ts";
-import { APP, L, NET, copyBootDisk, database, machineName, toHistory, type Database } from "./vx.ts";
+import { APP, L, NET, copyBootDisk, database, machineName, runningWithin, toHistory, type Database } from "./vx.ts";
 
 export const PARTS = ["branch", "cold", "memory", "restore", "wake", "clean"] as const;
 export type Part = (typeof PARTS)[number];
@@ -93,7 +93,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
       again.push(second.executionMs);
       ctx.log(`branch ${run}: ${ms(made.total)} to safe, first lookup ${ms(first.executionMs)}, scan ${ms(whole.executionMs)} (${whole.sharedRead} reads, ${whole.sharedHit} hits), again ${ms(second.executionMs)}`);
       await remove(ctx, made.db.name);
-    }, () => remove(ctx, `bench-b${run}`));
+    }, () => removeLeftovers(ctx, `bench-b${run}`).then(() => removeOrphanPoints(ctx, name, ["bench"])));
     add("Branch: capture → safe to use", total);
     add("Branch: capture call (parent keeps running)", captureMs);
     add("Branch: first query (index lookup)", lookup);
@@ -120,7 +120,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
       ctx.log(`cold ${run}: ${ms(total.at(-1)!)} to first answer, first lookup ${ms(first.executionMs)}, scan ${ms(whole.executionMs)} (${whole.sharedRead} reads, ${whole.sharedHit} hits), again ${ms(second.executionMs)}`);
       await remove(ctx, cold.name);
       await removePoint(ctx, point.point);
-    }, () => remove(ctx, `bench-c${run}`));
+    }, () => removeLeftovers(ctx, `bench-c${run}`).then(() => removeOrphanPoints(ctx, name, ["bench"])));
     add("Cold copy: capture → first answer (boot + WAL recovery)", total);
     add("Cold copy: first query (index lookup)", lookup);
     add("Cold copy: full scan of pgbench_accounts", scan);
@@ -256,7 +256,7 @@ async function coldCopy(ctx: Ctx, parent: Database, pointId: string, name: strin
     devices: [client.machine.device.net({ name: NET, network: config.network as NetworkId })],
     labels: { [L.app]: APP, [L.db]: name, [L.root]: parent.root, [L.made]: String(Date.now()), [L.idle]: "off", [L.every]: "off" },
   });
-  machine = (await client.machine.until(machine, "running")) as OciMachine;
+  machine = await runningWithin(client, machine);
   return database(client, name);
 }
 

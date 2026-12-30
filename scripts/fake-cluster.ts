@@ -7,7 +7,8 @@
 import { simControl } from "../test/helpers/sim.ts";
 
 const port = Number(process.env["PORT"] ?? 7400);
-const { control } = await simControl({ port, dial: false });
+// LIVELY=1: databases named quiet… or staging… go idle, the others have clients and a moving WAL (for the status page).
+const { control } = await simControl({ port, dial: false, lively: process.env["LIVELY"] === "1" });
 process.stderr.write(`fake virtax control plane on 127.0.0.1:${control.server.port} (bp-agent simulated, guest service named "metrics")\n`);
 process.on("SIGINT", () => void control.close().then(() => process.exit(0)));
 process.on("SIGTERM", () => void control.close().then(() => process.exit(0)));

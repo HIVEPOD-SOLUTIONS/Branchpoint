@@ -4,6 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export BP_HOME; BP_HOME="$(mktemp -d)"
 export VIRTAX_API=127.0.0.1
+if (exec 3<>/dev/tcp/127.0.0.1/7400) 2>/dev/null; then
+  echo "smoke: port 7400 is taken (a fake cluster from scripts/status-demo.sh?): stop it first" >&2
+  exit 1
+fi
 bun run build >/dev/null
 bun scripts/fake-cluster.ts 2>/dev/null &
 fake=$!

@@ -209,11 +209,10 @@ bin/bp init --api <control address> --domain db.example.com   # point *.db.examp
 scripts/day1.sh                             # the four risky things, PASS/FAIL
 ```
 
-Without a cluster, try the CLI against virtax's own fake control plane (nothing runs inside the machines):
-
-```bash
-bun scripts/fake-cluster.ts & VIRTAX_API=127.0.0.1 bin/bp init
-```
+Without a cluster, `scripts/status-demo.sh` runs virtax's own fake control plane with simulated agents, makes a
+family of databases on it, and starts `bp daemon` with the status page at http://127.0.0.1:9187/. Nothing runs
+inside the machines: sessions, WAL and idle time are simulated, and `staging` goes idle and sleeps after 45 s.
+`scripts/smoke.sh` runs every CLI command against the same fake.
 
 ### Commands
 
@@ -226,20 +225,31 @@ bun scripts/fake-cluster.ts & VIRTAX_API=127.0.0.1 bin/bp init
 | `bp restore <name> --at 12:02` | point-in-time restore behind the same host |
 | `bp hibernate <name>` · `bp wake <name>` | by hand |
 | `bp connect <name> [--psql]` · `bp proxy <name>` | reach it |
-| `bp daemon [--metrics 127.0.0.1:9187]` | scale to zero, rolling points, retention, Prometheus metrics |
+| `bp daemon [--metrics 127.0.0.1:9187]` | scale to zero, rolling points, retention; status page, `/state`, `/metrics` |
 | `bp torture <name> [--forks 100]` · `bp bench <name>` | the proof and the numbers |
 | `bp rm <name>` · `bp doctor` · `bp init` | |
 
-`bp daemon --metrics` exposes per-database metrics virtax's VMMs do not: client sessions, active queries, idle
-seconds, transactions, cache hit ratio, hibernations, wakes, points taken and expired.
-[`deploy/bp-daemon.service`](deploy/bp-daemon.service) runs it under systemd.
+`bp daemon --metrics 127.0.0.1:9187` serves three things, all read-only:
+
+* **`/`, a status page.** It shows the databases as a family tree, each with its phase, client sessions, cache hit
+  ratio, and an idle timer filling toward its sleep threshold (or the reason it will not sleep). Below that are a
+  timeline of the selected database's points (rolling, branch, manual, pre-restore, pinned) and what the daemon did
+  lately (hibernated, woke, branched, restored, let points go). One self-contained file with no external requests,
+  so it works through an SSH tunnel (`ssh -L 9187:127.0.0.1:9187 server`). It follows the light or dark system
+  setting.
+* **`/state`**, the same as JSON.
+* **`/metrics`**, per-database Prometheus metrics that virtax's VMMs do not export: client sessions, active
+  queries, idle seconds, transactions, cache hit ratio, hibernations, wakes, points taken and expired.
+
+The daemon notices changes made by anyone, so a `bp branch` run elsewhere, a wake through a host, or a point taken
+with `vx` all show up. [`deploy/bp-daemon.service`](deploy/bp-daemon.service) runs it under systemd.
 
 ## Tests
 
 | Layer | What runs | Command |
 |---|---|---|
 | Pure logic | retention tiers, idle policy, durations/moments, stats | `bun run test` |
-| Controller | create, branch, branch of branch, points, restore with host cut-over, hibernate/wake, remove, daemon (idle → hibernate, rolling points only on WAL change, retention), all through the real SDK against **virtax's own fake control plane** with a simulated agent behind its guest channel | `bun run test` |
+| Controller | create, branch, branch of branch, points, restore with host cut-over, hibernate/wake, remove, daemon (idle → hibernate, rolling points only on WAL change, retention, the family tree and events it reports, its HTTP routes and the status page's script), all through the real SDK against **virtax's own fake control plane** with a simulated agent behind its guest channel | `bun run test` |
 | Agent | the **compiled binary** inside a **real `postgres:18`** container, environment cleared, driven over its socket with init's own `Configure` and `Hook` calls. A hand-made fork (sessions holding a row lock, a running query, a subscription with its slot, archiving, a synchronous standby that never comes) is checked hazard by hazard, plus TLS with `sslnegotiation=direct`, stall detection and wake | `bun run test:pg` |
 | CLI | the Node bundle, end to end, against the fake cluster in another process | `scripts/smoke.sh` |
 | Real cluster | the four risks, then the torture test and benchmarks | `scripts/day1.sh`, `bp torture`, `bp bench` |

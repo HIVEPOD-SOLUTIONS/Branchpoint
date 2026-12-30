@@ -20,6 +20,11 @@ import { APP, L, databases, database, history, hostsOf, open, type Database } fr
 
 const say = (line = ""): void => void process.stdout.write(`${line}\n`);
 const note = (line: string): void => void process.stderr.write(`${line}\n`);
+// `bp list | head -1`: a reader that has had enough is not an error.
+process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code === "EPIPE") process.exit(0);
+  throw error;
+});
 
 function table(head: string[], rows: string[][]): void {
   const widths = head.map((cell, column) => Math.max(cell.length, ...rows.map((row) => (row[column] ?? "").length)));
@@ -341,7 +346,7 @@ program
   .description("the controller: hibernate idle databases, take rolling points, let old ones go")
   .option("--tick <duration>", "how often to look", "5s")
   .option("--min-awake <duration>", "keep a database up at least this long after it wakes", "60s")
-  .option("--metrics <address>", "serve Prometheus metrics, such as 127.0.0.1:9187")
+  .option("--metrics <address>", "serve the status page (/), its data (/state) and Prometheus metrics (/metrics), such as 127.0.0.1:9187")
   .option("--dry-run", "say what it would do, and do nothing")
   .action(async (options: { tick: string; minAwake: string; metrics?: string; dryRun?: boolean }) => {
     const config = loadConfig();

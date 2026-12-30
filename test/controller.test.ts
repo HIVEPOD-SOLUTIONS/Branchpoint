@@ -187,4 +187,46 @@ describe("the daemon", () => {
     expect(left.has(sameHour.id)).toBe(false);
     expect(left.has(tooOld.id)).toBe(false);
   });
+
+  test("its state draws the family tree, the history and what it did", async () => {
+    await daemon.tick();
+    const made = await ops.branch(ctx, "busy", "busy-fix", { host: false });
+    await daemon.tick();
+    const state = daemon.state();
+    const branch = state.databases.find((db) => db.name === "busy-fix");
+    expect(branch?.parent).toBe("busy");
+    expect(branch?.machine).toBe(made.db.machine.id);
+    expect(branch?.fork?.rolledBack).toBe(1);
+    expect(state.databases.find((db) => db.name === "busy")?.history.map((entry) => entry.id)).toContain(made.point.point.id);
+    const said = state.events.map((event) => `${event.db}: ${event.text}`);
+    expect(said).toContain("busy-fix: appeared: branch of busy");
+    expect(said.some((line) => line.startsWith("busy-fix: fork made safe in"))).toBe(true);
+    // Newest first.
+    expect(state.events[0]!.at).toBeGreaterThanOrEqual(state.events.at(-1)!.at);
+    await ops.remove(ctx, "busy-fix");
+    await daemon.tick();
+    expect(daemon.state().events[0]).toMatchObject({ db: "busy-fix", text: "removed" });
+  });
+
+  test("serves the status page, its state and metrics, read-only", async () => {
+    await daemon.tick();
+    const at = await daemon.serve("127.0.0.1:0");
+    try {
+      const base = `http://127.0.0.1:${at.port}`;
+      const page = await fetch(`${base}/`);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      const html = await page.text();
+      expect(html).toContain("<title>Branchpoint</title>");
+      // The page's script is JavaScript in a TypeScript template literal: one bad escape and the page is blank.
+      expect(() => new Function(html.split("<script>")[1]!.split("</script>")[0]!)).not.toThrow();
+      const state = (await (await fetch(`${base}/state`)).json()) as { databases: { name: string; phase: string }[] };
+      expect(state.databases.map((db) => db.name).sort()).toEqual(["busy", "quiet"]);
+      expect(state.databases.find((db) => db.name === "quiet")?.phase).toBe("hibernated");
+      expect(await (await fetch(`${base}/metrics`)).text()).toContain("# TYPE bp_hibernated gauge");
+      expect((await fetch(`${base}/state`, { method: "POST" })).status).toBe(405);
+      expect((await fetch(`${base}/nothing`)).status).toBe(404);
+    } finally {
+      daemon.stop();
+    }
+  });
 });

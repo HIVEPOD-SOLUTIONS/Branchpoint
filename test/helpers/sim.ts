@@ -34,7 +34,8 @@ const encoder = new TextEncoder();
 
 /** The fake control plane with the simulated agent behind it. `at` binds it where a separate process can reach it,
  * such as 127.0.0.1:7400 for `bp` run against it (scripts/fake-cluster.ts). */
-export async function simControl(at: { port?: number; dial?: boolean } = {}): Promise<Pick<Sim, "control" | "agents" | "agent">> {
+export async function simControl(at: { port?: number; dial?: boolean; lively?: boolean } = {}): Promise<Pick<Sim, "control" | "agents" | "agent">> {
+  const { lively, ...bind } = at;
   const agents = new Map<string, SimAgent>();
   const agent = (machine: string) => {
     let found = agents.get(machine);
@@ -54,6 +55,7 @@ export async function simControl(at: { port?: number; dial?: boolean } = {}): Pr
     switch (method) {
       case METHODS.status: {
         const now = Date.now();
+        if (lively) live(state, machineId, labels["bp-db"] ?? "", now);
         const fork: ForkReport | null = labels["bp-from"]
           ? {
               at: new Date(now).toISOString(), machine: machineId, from: "mch_parent", mark: { at: new Date(now).toISOString(), lsn: state.lsn, timeline: 1, clientSessions: 2, openTransactions: 1 },
@@ -88,6 +90,25 @@ export async function simControl(at: { port?: number; dial?: boolean } = {}): Pr
     }
   };
 
+  /** For a demo against the fake: databases named quiet… or staging… have no clients and go idle from their start or
+   * last wake; the others have a few clients and a WAL that moves. */
+  const since = new Map<string, number>();
+  const live = (state: SimAgent, machine: string, db: string, now: number) => {
+    if (/^(quiet|staging)/.test(db)) {
+      let idleSince = since.get(machine) ?? now;
+      for (const event of ctl.state["events"] as W[]) {
+        const phase = event["machine_phase"];
+        if (phase?.["machine"] === machine && phase["from"] === "PHASE_HIBERNATED" && phase["to"] === "PHASE_RUNNING") idleSince = Math.max(idleSince, Number(event["time"]["seconds"]) * 1000);
+      }
+      since.set(machine, idleSince);
+      Object.assign(state, { sessions: 0, idleForMs: now - idleSince });
+    } else {
+      const [high, low] = state.lsn.split("/");
+      state.lsn = `${high}/${(parseInt(low!, 16) + 4096 + Math.floor(Math.random() * 65536)).toString(16).toUpperCase()}`;
+      Object.assign(state, { sessions: 1 + Math.floor(Math.random() * 8), idleForMs: 0 });
+    }
+  };
+
   ctl = await control({
     handlers: {
       "Inside.Call": (call: any) =>
@@ -111,7 +132,7 @@ export async function simControl(at: { port?: number; dial?: boolean } = {}): Pr
         }),
     },
     exec: (exec) => ({ output: `ran ${exec.command.join(" ")}\n`, code: 0 }),
-    ...at,
+    ...bind,
   });
   return { control: ctl, agents, agent };
 }

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaults, loadCredentials, type Config } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
+import { bench } from "../src/bench.ts";
 import { torture } from "../src/torture.ts";
 import * as ops from "../src/ops.ts";
 import { L, database, databases, history, hostsOf } from "../src/vx.ts";
@@ -271,6 +272,25 @@ describe("the torture test", () => {
     expect(await s.client.machine.list({ labels: { [L.load]: "tortured" } })).toHaveLength(0);
     expect((await databases(s.client)).map((db) => db.name)).not.toContain("tortured-t1");
     expect(readFileSync(join(out, readdirSync(out).find((file) => file.endsWith(".md"))!), "utf8")).toContain("from a machine of their own");
+    rmSync(out, { recursive: true, force: true });
+  }, 30_000);
+});
+
+describe("the benchmarks", () => {
+  test("branch and cold-copy runs write their report, a checkpoint first", async () => {
+    await ops.create(ctx, "benched", { host: false });
+    const made = await database(s.client, "benched");
+    const out = mkdtempSync(join(tmpdir(), "bp-bench-"));
+    const done = await bench(ctx, "benched", { runs: 2, scale: 1, memoryBranches: 1, parts: ["branch", "cold"], out });
+    const measures = done.rows.map((row) => row.measure);
+    expect(measures).toContain("Branch: the same scan again");
+    expect(measures).toContain("Cold copy: the same scan again");
+    expect(done.rows.every((row) => row.values.length === 2)).toBe(true);
+    expect(done.markdown).not.toContain("left out");
+    expect(s.agent(made.machine.id).queries[1]).toBe("CHECKPOINT");
+    // Every branch and cold copy it made is gone.
+    expect((await databases(s.client)).map((db) => db.name).filter((name) => name.startsWith("bench-"))).toEqual([]);
+    expect(readdirSync(out).filter((file) => file.endsWith(".md"))).toHaveLength(1);
     rmSync(out, { recursive: true, force: true });
   }, 30_000);
 });

@@ -105,6 +105,8 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
         state.queries.push(sql);
         return { command: "SELECT", rowCount: 1, fields: ["ok"], rows: [{ ok: true }], ms: 1 };
       }
+      case METHODS.probe:
+        return { wallMs: 1.2, planningMs: 0.1, executionMs: 1, sharedHit: 16, sharedRead: 0, rows: 1 };
       case METHODS.stalls:
         return { since: new Date(0).toISOString(), maxGapMs: 7, gaps: [] };
       default:

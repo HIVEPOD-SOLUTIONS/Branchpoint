@@ -22,7 +22,7 @@ import { proxy } from "./proxy.ts";
 import { markdownTable, ms, summarize } from "./stats.ts";
 import { hasPgbench, pgbenchInit, type TortureReport } from "./torture.ts";
 import { formatSize } from "./units.ts";
-import { APP, L, NET, database, machineName, toHistory, type Database } from "./vx.ts";
+import { APP, L, NET, copyBootDisk, database, machineName, toHistory, type Database } from "./vx.ts";
 
 export const PARTS = ["branch", "cold", "memory", "restore", "wake", "clean"] as const;
 export type Part = (typeof PARTS)[number];
@@ -50,6 +50,18 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
   const add = (measure: string, values: number[], unit: Row["unit"] = "ms", note?: string) => rows.push({ measure, values, unit, ...(note ? { note } : {}) });
   let parent = await database(ctx.client, name);
   const want = (part: Part) => options.parts.includes(part);
+  // One run that fails is told of, cleaned up after and left out; the rest go on, and the report is written whatever.
+  const failures: string[] = [];
+  const attempt = async (what: string, work: () => Promise<void>, cleanup: () => Promise<unknown> = async () => {}) => {
+    try {
+      await work();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      failures.push(`${what}: ${message}`);
+      ctx.log(`${what} failed, left out: ${message}`);
+      await cleanup().catch(() => {});
+    }
+  };
 
   if (!(await hasPgbench(ctx, parent))) {
     ctx.log(`pgbench -i -s ${options.scale}`);
@@ -66,7 +78,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
 
   if (want("branch")) {
     const total: number[] = [], captureMs: number[] = [], lookup: number[] = [], scan: number[] = [], reads: number[] = [], again: number[] = [];
-    for (let run = 1; run <= options.runs; run += 1) {
+    for (let run = 1; run <= options.runs; run += 1) await attempt(`branch ${run}`, async () => {
       const made = await branch(ctx, name, `bench-b${run}`, { kind: "bench", host: false, idle: "off", every: "off" });
       const first = await ctx.agent.probe(made.db.machine, LOOKUP);
       const whole = await ctx.agent.probe(made.db.machine, SCAN);
@@ -81,7 +93,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
       again.push(second.executionMs);
       ctx.log(`branch ${run}: ${ms(made.total)} to safe, first lookup ${ms(first.executionMs)}, scan ${ms(whole.executionMs)} (${whole.sharedRead} reads, ${whole.sharedHit} hits), again ${ms(second.executionMs)}`);
       await remove(ctx, made.db.name);
-    }
+    }, () => remove(ctx, `bench-b${run}`));
     add("Branch: capture → safe to use", total);
     add("Branch: capture call (parent keeps running)", captureMs);
     add("Branch: first query (index lookup)", lookup);
@@ -92,7 +104,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
 
   if (want("cold")) {
     const total: number[] = [], lookup: number[] = [], scan: number[] = [], reads: number[] = [], again: number[] = [];
-    for (let run = 1; run <= options.runs; run += 1) {
+    for (let run = 1; run <= options.runs; run += 1) await attempt(`cold ${run}`, async () => {
       const started = performance.now();
       const { history: point } = await capture(ctx, parent, "bench");
       const cold = await coldCopy(ctx, parent, point.point.id, `bench-c${run}`);
@@ -108,7 +120,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
       ctx.log(`cold ${run}: ${ms(total.at(-1)!)} to first answer, first lookup ${ms(first.executionMs)}, scan ${ms(whole.executionMs)} (${whole.sharedRead} reads, ${whole.sharedHit} hits), again ${ms(second.executionMs)}`);
       await remove(ctx, cold.name);
       await removePoint(ctx, point.point);
-    }
+    }, () => remove(ctx, `bench-c${run}`));
     add("Cold copy: capture → first answer (boot + WAL recovery)", total);
     add("Cold copy: first query (index lookup)", lookup);
     add("Cold copy: full scan of pgbench_accounts", scan);
@@ -150,13 +162,13 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
   if (want("restore")) {
     const total: number[] = [], cutOver: number[] = [];
     const target = await capture(ctx, parent, "manual", { pin: true });
-    for (let run = 1; run <= options.runs; run += 1) {
+    for (let run = 1; run <= options.runs; run += 1) await attempt(`restore ${run}`, async () => {
       const done = await restore(ctx, name, { point: target.history.point.id });
       total.push(done.total);
       cutOver.push(done.timings["cut-over"] ?? Number.NaN);
       ctx.log(`restore ${run}: ${ms(done.total)} (cut-over ${ms(done.timings["cut-over"] ?? Number.NaN)})`);
       if (done.safety) await removePoint(ctx, done.safety.point);
-    }
+    });
     await removePoint(ctx, target.history.point);
     parent = await database(ctx.client, name);
     add("Restore: point → database back, host switched", total);
@@ -181,7 +193,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
     const host = ctx.config.domain ? `${name}.${ctx.config.domain}` : null;
     const psql = host && psqlMajor() >= 17 ? "psql" : null;
     try {
-      for (let run = 1; run <= options.runs; run += 1) {
+      for (let run = 1; run <= options.runs; run += 1) await attempt(`wake ${run}`, async () => {
         awake.push(await ask());
         parent = await database(ctx.client, name);
         let started = performance.now();
@@ -199,7 +211,10 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
           ingress.push(performance.now() - started);
         }
         ctx.log(`wake ${run}: connect awake ${ms(awake.at(-1)!)}, asleep ${ms(asleep.at(-1)!)}, wake ${ms(waking.at(-1)!)}`);
-      }
+      }, async () => {
+        const now = await database(ctx.client, name);
+        if (now.machine.phase === "hibernated") await ctx.client.machine.wake(now.machine, { wait: true });
+      });
     } finally {
       server.close();
     }
@@ -216,10 +231,10 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
   }
 
   const startedAt = new Date().toISOString().replace(/[:.]/g, "-");
-  const markdown = benchMarkdown(name, parent, rows, parentScan);
+  const markdown = benchMarkdown(name, parent, rows, parentScan, failures);
   mkdirSync(options.out, { recursive: true });
   const file = join(options.out, `bench-${startedAt}`);
-  writeFileSync(`${file}.json`, `${JSON.stringify({ db: name, options, rows, parentScan }, null, 2)}\n`);
+  writeFileSync(`${file}.json`, `${JSON.stringify({ db: name, options, rows, parentScan, failures }, null, 2)}\n`);
   writeFileSync(`${file}.md`, markdown);
   return { rows, markdown, file: `${file}.md` };
 }
@@ -228,8 +243,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
 async function coldCopy(ctx: Ctx, parent: Database, pointId: string, name: string): Promise<Database> {
   const { client, config } = ctx;
   const point = toHistory(await client.point.get(pointId as PointId))!;
-  const boot = point.point.disks["boot"]!;
-  const disk = await client.disk.copy(boot, { name: `${machineName(name)}-boot`, labels: { [L.app]: APP, [L.db]: name } }, { wait: true });
+  const disk = await copyBootDisk(client, point.point, `${machineName(name)}-boot`, { [L.app]: APP, [L.db]: name });
   const source = parent.machine;
   let machine = await client.machine.create({
     name: machineName(name),
@@ -260,7 +274,7 @@ function newestTorture(dir: string): TortureReport | null {
   return newest ? (JSON.parse(readFileSync(join(dir, newest), "utf8")) as TortureReport) : null;
 }
 
-function benchMarkdown(name: string, parent: Database, rows: Row[], parentScan: ProbeResult): string {
+function benchMarkdown(name: string, parent: Database, rows: Row[], parentScan: ProbeResult, failures: string[]): string {
   const show = (row: Row, value: number) => (row.unit === "ms" ? ms(value) : row.unit === "bytes" ? formatSize(value) : Number.isFinite(value) ? String(Math.round(value)) : "-");
   return [
     `# Branchpoint benchmarks: ${name}`,
@@ -275,5 +289,6 @@ function benchMarkdown(name: string, parent: Database, rows: Row[], parentScan: 
       }),
     ),
     "",
+    ...(failures.length ? ["Runs left out because they failed:", "", ...failures.map((failure) => `- ${failure}`), ""] : []),
   ].join("\n");
 }

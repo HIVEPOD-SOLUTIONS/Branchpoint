@@ -151,23 +151,27 @@ export async function relabel<T extends Machine | Point>(
 }
 
 /**
- * What a machine is made from to carry on from a point: a copy of the point's boot disk. On the worker the point was
- * taken on, the point can start machines before all of it is in the pool, so the copy is asked for at once; if the
- * cluster wants the point whole first, it is waited for.
+ * A copy of a point's boot disk. It is asked for at once: on the worker the point was taken on, the point can start
+ * machines before all of it is in the pool. When the cluster wants the point whole first ("it is still being made"),
+ * the point is waited for and the copy asked for again.
  */
-export async function resumeFrom(client: Client, point: Point, name: string, labels: Record<string, string>): Promise<OciResume> {
-  if (point.kind !== "oci") throw new Error(`${point.id} is not of an oci machine`);
+export async function copyBootDisk(client: Client, point: Point, name: string, labels: Record<string, string>): Promise<Disk> {
   const boot = point.disks["boot"];
   if (!boot) throw new Error(`${point.id} has no boot disk`);
   try {
-    const disk = await client.disk.copy(boot, { name, labels }, { wait: true });
-    return { kind: "oci", disk: disk.id, point: point.id };
+    return await client.disk.copy(boot, { name, labels }, { wait: true });
   } catch (error) {
     if (!failed(error, "conflict")) throw error;
-    const ready = await client.waitForReady(point);
-    if (ready.kind !== "oci") throw error;
-    return client.image.point(ready);
+    await client.waitForReady(point);
+    return client.disk.copy(boot, { name, labels }, { wait: true });
   }
+}
+
+/** What a machine is made from to carry on from a point: a copy of the point's boot disk, and the point. */
+export async function resumeFrom(client: Client, point: Point, name: string, labels: Record<string, string>): Promise<OciResume> {
+  if (point.kind !== "oci") throw new Error(`${point.id} is not of an oci machine`);
+  const disk = await copyBootDisk(client, point, name, labels);
+  return { kind: "oci", disk: disk.id, point: point.id };
 }
 
 /** The disk every new database's boot disk is copied from: the image, made into a disk once. */

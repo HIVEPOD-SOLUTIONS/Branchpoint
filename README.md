@@ -99,7 +99,7 @@ What the numbers say:
   ended all 9 inherited sessions, and Postgres rolled back 524 transactions caught mid-flight, at least one per fork.
   Every fork still passed the invariant and `pg_amcheck`. That run stopped at fork 95, not on a failed check: fork
   94's agent did not answer in time, so it could not be checked, and fork 95's point never became ready because
-  virtax's storage stalled ([finding 6](#findings-about-virtax)).
+  the storage pool had no room left above its reserve ([finding 6](#findings-about-virtax)).
 * **Memory is shared.** Five branches of a 1 GiB machine added nothing measurable to the worker while idle, and 60 MiB
   each after 10 s of pgbench writes.
 
@@ -251,14 +251,16 @@ Things learned building this, worth knowing for anyone building on virtax:
    answers at the advertised one.
 5. **A machine from a point needs its devices given again**, the same names (`devices do not line up` otherwise).
    Its agent is configured again with the new machine's id before `after-start-from-point`.
-6. **The storage pool can run out of room to hand out, and a point then waits forever.** After a day of benchmarks
-   and two torture runs, about 200 forks with each point made and removed again, control counted 47.6 GiB of the
-   single node's 64 GiB pool as used and all 64 GiB as handed to the one worker, with 16 GiB kept back for what is
-   new. The worker counted 16.4 GiB free. A torture fork's point then never became ready: the worker log repeated
-   `no segment granted` for one layer of the disk being copied, and since virtax's own waits have no limit, the copy
-   would have waited forever. Branchpoint gives up after 180 s and says what the point is doing. Removing that point
-   (`bp gc`) stopped the loop, and new points became ready again shortly after. Removing points gave back little
-   (48.0 → 47.4 GiB). `bp doctor` now shows the pool, and `bp gc` lets go of what Branchpoint left behind.
+6. **A database forked often holds pool space until it is removed, and at the pool's reserve new disks wait without
+   end.** After two torture runs, about 200 forks of one database under pgbench with each point removed after its
+   check, the single node's 64 GiB pool held 48 GiB. Removing the leftover points gave back little (48.0 → 47.4
+   GiB); removing the database itself took it to 8.5 GiB. So the database held the 40 GiB, most likely as the layers
+   each capture froze of its boot disk, which stay with the disk after their points go. Once the worker's free part
+   of the pool came down to the 16 GiB reserve, new disks waited: a fork's point never became ready, with the worker
+   log repeating `no segment granted`, and a new database's machine never began its command. virtax says why, in
+   the machine's `waiting` ("its disk waits for room in the pool"), but its waits have no limit, so a caller that
+   sets none hangs. Branchpoint gives up after 180 s and prints what virtax says; `bp doctor` checks each worker's
+   free space against the reserve, and `bp gc` removes what Branchpoint left behind.
 
 ## Run it
 

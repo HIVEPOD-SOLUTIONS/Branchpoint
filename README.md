@@ -4,16 +4,19 @@
 live branches that start with a warm buffer cache, point-in-time restore without WAL replay, and scale to zero with
 wake on connect. Your team runs it on one server.
 
+Real output, from an EC2 instance running virtax:
+
 ```console
-$ bp branch main fix-migration
-fix-migration: branched from main at 12:02:31 (lsn 0/3A51C2F8) in …
-  capture …, disk …, start …, fork-safe …, host …
-  fork made safe in … ms: 8 inherited sessions ended, 6 open transactions rolled back
-connect: psql "postgresql://postgres:…@fix-migration.db.example.com:443/postgres?sslmode=verify-full&sslnegotiation=direct&…"
+$ bp branch spike spike-b --no-host
+spike-b: branched from spike at 20:48:47 (lsn 0/1773F88) in 3.46 s
+  capture 5.20 ms, mark 207.6 ms, disk 11.8 ms, start 3.21 s, fork-safe 14.0 ms, host 5.10 ms
+  fork made safe in 325 ms: 1 inherited sessions ended, 0 open transactions rolled back
 ```
 
-The parent keeps serving traffic. The branch is a full copy of the running Postgres, taken at a single instant:
-every page in its buffer cache, every committed row. Its first query runs as fast as it would on the parent.
+The parent keeps serving traffic. It is held still only while virtax captures it: a few hundred milliseconds here,
+under nested virtualization, and the capture call itself answers in about 4 ms. The branch is a full copy of the running
+Postgres, taken at a single instant: every page of its buffer cache, every committed row, nothing to recover. Its
+queries read nothing from disk.
 
 ## Why this is new
 
@@ -30,6 +33,7 @@ original was. Branchpoint makes that safe and useful for Postgres:
 | What is copied | data files | the running machine: memory, CPU state, disks |
 | Startup | crash recovery (WAL replay) | none: Postgres is already running |
 | Buffer cache | empty | the parent's, shared copy-on-write |
+| First touch of a page | a read from storage | a page fault into memory shared with the parent |
 | Branch a sleeping database | wake it first | yes: capturing does not wake a hibernated machine |
 | Restore to a moment | replay WAL up to it | start from the point; replay nothing |
 
@@ -38,25 +42,50 @@ A fork carries everything along, though, including what must not run twice. Most
 
 ## Results
 
-> Measured with `bp bench main` and `bp torture main` on **[fill in: server, CPU, RAM]**, virtax **[build]**,
-> Postgres 18.7, a 1 vCPU / 1 GiB machine with `shared_buffers=256MB`, pgbench scale 10 (~150 MB).
-> The tables are written to `bench/results/` by the commands. Medians and p95 over 10 runs.
+Measured on 30 December 2026 on an AWS EC2 **m7i.xlarge** (4 vCPU, 16 GiB, eu-west-1) with **nested
+virtualization**, which makes every page fault and VM exit dearer than on the bare metal virtax is tested on.
+virtax 0.1.28, Ubuntu 26.04 (kernel 7.0-aws). Postgres 18.7 in a 1 vCPU / 1 GiB machine, `shared_buffers=256MB`,
+pgbench scale 10 (`pgbench_accounts`: 16,394 pages, 128 MiB) prewarmed in the parent, and a `CHECKPOINT` before the
+runs. `bp bench main` and `bp torture` write these tables to `bench/results/`.
 
-| Measure | Median | p95 | Command |
+| Measure | Median | p95 | n |
 |---|---|---|---|
-| Branch: capture → Postgres safe to use | … | … | `bp bench main --only branch` |
-| Branch: first query (index lookup) | … | … | 〃 |
-| Branch: full scan, buffers read from disk | … | … | 〃 (expect 0) |
-| Cold copy of the same point: capture → first answer | … | … | `bp bench main --only cold` |
-| Cold copy: full scan, buffers read from disk | … | … | 〃 |
-| Worker memory added per branch, idle / after writes | … | … | `bp bench main --only memory` |
-| Point-in-time restore, host switched | … | … | `bp bench main --only restore` |
-| Wake on connect (hibernated → `SELECT 1`) | … | … | `bp bench main --only wake` |
-| Parent held still during a capture | … | … | `bp torture main` |
-| **Forks under write load verified clean** | **… / …** | | `bp torture main --forks 100` |
+| **Branch: capture → Postgres safe to use** | **1.15 s** | 1.27 s | 10 |
+| Capture call (the parent keeps serving) | 4.05 ms | 183 ms | 10 |
+| Cold copy of the same point: capture → first answer (boot + recovery) | 1.92 s | 3.28 s | 8 |
+| Branch: first full scan of `pgbench_accounts` | 741 ms, **0 buffers read** | 759 ms | 10 |
+| Cold copy: first full scan | 667 ms, 16,393 buffers read | 1.38 s | 8 |
+| Branch: the same scan again | **125 ms** | 130 ms | 10 |
+| Cold copy: the same scan again | 180 ms | 185 ms | 8 |
+| Branch: first index lookup | 3.14 ms | 7.55 ms | 10 |
+| Cold copy: first index lookup | 0.60 ms | 14.8 ms | 8 |
+| Worker memory added per branch: idle / after 10 s of pgbench | **0 B** / 59.8 MiB | | 5 branches |
+| Point-in-time restore, host switched | 1.26 s | 1.56 s | 10 |
+| The restore's cut-over (host pointed at the restored machine) | **5.75 ms** | 10.7 ms | 10 |
+| Hibernate / wake (API) | 789 ms / 434 ms | 1.15 s / 439 ms | 10 |
+| **Wake on connect**: hibernated → `SELECT 1` through the `--wakes` host, direct TLS | **562 ms** | 650 ms | 10 |
+| The same through `bp proxy` / connecting when awake | 510 ms / 33 ms | 3.09 s / 38 ms | 10 |
+| **Forks under pgbench load verified clean** (invariant and `pg_amcheck`) | **100 / 100** | | 100 |
 
-The **cold copy** row is the honest baseline: a machine booted from a copy of the *same point's disk*, without its
-memory. That is what storage-only branching gives. Both rows measure the same data at the same instant.
+The **cold copy** is the honest baseline: a machine booted from a copy of the *same point's disk*, without its memory.
+That is what storage-level branching gives. Both measure the same data at the same instant.
+
+What the numbers say:
+
+* **A branch is ready sooner and reads nothing from disk.** It answers in about a second, with the parent's buffer
+  cache in place: 0 of 16,394 pages read. A cold copy of the same point needs about 1.9 s to boot and recover (4 s for
+  the first, when nothing was cached on the worker) and then reads every page from storage.
+* **The first touch is not free.** The branch's memory is the point's, shared copy-on-write, and the first time the
+  branch touches a page it takes a page fault into that memory. Under nested virtualization a fault is dear: the first
+  full scan, 128 MiB of buffers, cost about as much as the cold copy's reads, 741 against 667 ms. Those reads came from
+  the worker's cache, though: the first cold copy, with nothing cached, took 1.75 s. A database whose working set is
+  touched once and then reused gains; one that touches all of it once, as here, is about even under nested
+  virtualization. Bare metal, where faults are much cheaper, was not measured.
+* **After the first touch the branch keeps the parent's cache.** The same scan again: 125 ms on the branch, 180 ms on
+  the cold copy. A sequential scan of a table larger than a quarter of `shared_buffers` keeps only a small ring of
+  buffers, so the cold copy reads again where the branch has every page.
+* **Memory is shared.** Five branches of a 1 GiB machine added nothing measurable to the worker while idle, and 60 MiB
+  each after 10 s of pgbench writes.
 
 ## How it works
 

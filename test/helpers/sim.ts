@@ -15,6 +15,11 @@ export interface SimAgent {
   calls: string[];
   queries: string[];
   configured: string | null;
+  /** How long after the capture call answers the hook runs and the capture is counted: virtax's worker runs
+   * before-capture once the cluster has agreed, after the call has answered. */
+  markDelayMs: number;
+  /** Each capture as the agent knows it: when it was first seen, and the WAL mark its hook took. */
+  captured: Map<string, { seenAt: number; lsn: string | null }>;
 }
 
 type W = Record<string, any>;
@@ -40,7 +45,7 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
   const agent = (machine: string) => {
     let found = agents.get(machine);
     if (!found) {
-      found = { sessions: 0, idleForMs: 0, lsn: "0/1000000", pgUp: true, calls: [], queries: [], configured: null };
+      found = { sessions: 0, idleForMs: 0, lsn: "0/1000000", pgUp: true, calls: [], queries: [], configured: null, markDelayMs: 0, captured: new Map() };
       agents.set(machine, found);
     }
     return found;
@@ -56,6 +61,18 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
       case METHODS.status: {
         const now = Date.now();
         if (lively) live(state, machineId, labels["bp-db"] ?? "", now);
+        // A capture counts, with the mark of the WAL at that moment, once its hook has run.
+        for (const point of (ctl.state["points"] as Map<string, W>).values()) {
+          if (point["of"] === machineId && !state.captured.has(point["id"])) state.captured.set(point["id"], { seenAt: now, lsn: null });
+        }
+        let captures = 0;
+        let lastCapture: Status["lastCapture"] = null;
+        for (const mark of state.captured.values()) {
+          if (now - mark.seenAt < state.markDelayMs) continue;
+          mark.lsn ??= state.lsn;
+          captures += 1;
+          lastCapture = { at: new Date(mark.seenAt).toISOString(), lsn: mark.lsn, timeline: 1, clientSessions: state.sessions, openTransactions: 0 };
+        }
         const fork: ForkReport | null = labels["bp-from"]
           ? {
               at: new Date(now).toISOString(), machine: machineId, from: "mch_parent", mark: { at: new Date(now).toISOString(), lsn: state.lsn, timeline: 1, clientSessions: 2, openTransactions: 1 },
@@ -68,8 +85,8 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
           pg: state.pgUp ? { up: true, version: "PostgreSQL 18.7", lsn: state.lsn, inRecovery: false, checksums: true, ssl: true } : { up: false, error: "starting" },
           activity: { clientSessions: state.sessions, activeQueries: 0, idleInTransaction: 0, lastSeenAt: new Date(now - state.idleForMs).toISOString(), idleForMs: state.idleForMs, transactions: 0 },
           cache: { hit: 99, read: 1, ratio: 0.99 },
-          lastCapture: { at: new Date(now).toISOString(), lsn: state.lsn, timeline: 1, clientSessions: state.sessions, openTransactions: 0 },
-          captures: 1,
+          lastCapture,
+          captures,
           fork,
           wakes: [],
           hooks: [],

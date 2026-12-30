@@ -181,12 +181,25 @@ export interface Captured {
   history: History;
   /** The capture call, from asking to the cluster's answer. */
   captureMs: number;
+  /** Then, until the agent had marked this capture and the mark was on the point. */
+  markMs: number;
 }
 
-/** Takes a point of a database. The agent's before-capture hook marks the WAL position in the machine's memory just
- * before the capture; it is read back and kept on the point as a label. */
+/** How long to wait for the agent to mark a capture: its worker runs the hook just after the cluster agrees. */
+const MARK_WAIT_MS = 3_000;
+
+/**
+ * Takes a point of a database. The agent's before-capture hook marks the WAL position in the machine's memory just
+ * before the capture; it is read back and kept on the point as a label.
+ *
+ * The capture call answers once the cluster has agreed, before the machine's worker has run the hook and captured
+ * it. So the agent's count of captures is read first, and the mark is taken only once the count has gone up: the
+ * mark of this capture, never the one before it, whatever the clocks say.
+ */
 export async function capture(ctx: Ctx, db: Database, kind: PointKind, options: { pin?: boolean } = {}): Promise<Captured> {
   const { client } = ctx;
+  const running = db.machine.phase === "running";
+  const before = running ? await ctx.agent.status(db.machine, 3_000).then((status) => status.captures, () => null) : null;
   const at = Date.now();
   const started = performance.now();
   let point = await client.machine.capture(db.machine, {
@@ -194,13 +207,24 @@ export async function capture(ctx: Ctx, db: Database, kind: PointKind, options: 
     labels: { [L.app]: APP, [L.db]: db.name, [L.kind]: kind, [L.at]: String(at), ...(options.pin ? { [L.pin]: "true" } : {}) },
   });
   const captureMs = performance.now() - started;
-  if (db.machine.phase === "running") {
-    const mark = await ctx.agent.status(db.machine, 3_000).then((status) => status.lastCapture, () => null);
-    // The mark is in the guest's clock: allow for some skew, while never taking the mark of an earlier capture.
-    if (mark && Date.parse(mark.at) >= at - 10_000) point = await relabel(client, point, { [L.lsn]: lsnLabel(mark.lsn) });
+  if (before !== null) {
+    const mark = await until(
+      `the agent of ${db.name} to mark the capture`,
+      async () => {
+        const status = await ctx.agent.status(db.machine, 2_000);
+        return status.captures > before ? status.lastCapture ?? undefined : undefined;
+      },
+      MARK_WAIT_MS,
+      10,
+    ).catch((error: unknown) => {
+      ctx.log(`warning: ${point.id} has no LSN: ${error instanceof Error ? error.message : String(error)} (is before-capture among the agent's hooks?)`);
+      return null;
+    });
+    if (mark) point = await relabel(client, point, { [L.lsn]: lsnLabel(mark.lsn) });
   }
+  const markMs = performance.now() - started - captureMs;
   if (options.pin) await client.point.pin(point).catch(() => {});
-  return { history: toHistory(point)!, captureMs };
+  return { history: toHistory(point)!, captureMs, markMs };
 }
 
 /** The newest point of a database taken at or before a moment. */
@@ -261,9 +285,14 @@ export async function branch(ctx: Ctx, parentName: string, name: string, options
   } else if (options.at) {
     point = await pointAt(ctx, parentName, options.at);
   } else {
-    point = (await capture(ctx, parent, options.kind ?? "branch")).history;
+    const captured = await capture(ctx, parent, options.kind ?? "branch");
+    point = captured.history;
+    clock.lap("capture");
+    // The call itself, and reading the agent's WAL mark after it, apart.
+    clock.timings["capture"] = Math.round(captured.captureMs * 10) / 10;
+    clock.timings["mark"] = Math.round(captured.markMs * 10) / 10;
   }
-  clock.lap("capture");
+  if (!("capture" in clock.timings)) clock.lap("capture");
 
   const labels = {
     [L.app]: APP,

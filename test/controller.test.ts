@@ -62,7 +62,7 @@ describe("a database's life", () => {
     expect(made.fork.done).toBe(true);
     expect(made.fork.rolledBack).toBe(1);
     expect(made.host?.hostname).toBe("fix-migration.db.test");
-    expect(Object.keys(made.timings)).toEqual(["capture", "disk", "start", "fork-safe", "host"]);
+    expect(Object.keys(made.timings)).toEqual(["capture", "mark", "disk", "start", "fork-safe", "host"]);
     // The agent was configured with the branch's own name.
     const services = s.control.state["machines"].get(made.db.machine.id)["inside"]["services"];
     expect(JSON.stringify(services)).toContain("fix-migration");
@@ -90,6 +90,22 @@ describe("a database's life", () => {
     await expect(ops.pointAt(ctx, "main", new Date(0))).rejects.toThrow(/no point/);
     const unpinned = await ops.pin(ctx, second.history.point.id, false);
     expect(unpinned.pinned).toBe(false);
+  });
+
+  test("a point takes the WAL mark of its own capture, though the hook runs after the call answers", async () => {
+    const db = await database(s.client, "main");
+    const agent = s.agent(db.machine.id);
+    agent.markDelayMs = 150;
+    agent.lsn = "0/AAAA000";
+    const first = await ops.capture(ctx, db, "manual");
+    // Written to straight after: the next capture's hook sees the new position, and a read made before that hook
+    // ran would still find the first capture's mark.
+    agent.lsn = "0/BBBB000";
+    const second = await ops.capture(ctx, db, "manual");
+    agent.markDelayMs = 0;
+    expect(first.history.lsn).toBe("0/AAAA000");
+    expect(second.history.lsn).toBe("0/BBBB000");
+    expect(second.markMs).toBeGreaterThanOrEqual(100);
   });
 
   test("restore starts the point beside the database, moves the host, and retires the old machine", async () => {

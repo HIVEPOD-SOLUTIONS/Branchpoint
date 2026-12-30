@@ -60,6 +60,8 @@ export interface ForkCheck {
   invariant: Invariant;
   amcheck: { ok: boolean; code: number; output: string } | null;
   writable: boolean;
+  /** The invariant was computed: the fork was looked at, whatever came of it. */
+  checked: boolean;
   ok: boolean;
   error?: string;
 }
@@ -73,7 +75,10 @@ export interface TortureReport {
   parent: { invariant: Invariant; amcheck: { ok: boolean; code: number; output: string } | null };
   load: { where: string; output: string };
   clean: number;
+  /** Forks that were checked and failed a check: the invariant, pg_amcheck, or a write and a commit. */
   corrupt: number;
+  /** Forks that could not be checked: something failed before the invariant was computed (see their errors). */
+  unchecked: number;
 }
 
 const decoder = new TextDecoder();
@@ -210,7 +215,7 @@ export async function torture(ctx: Ctx, name: string, options: TortureOptions, o
       const asked = new Date(Date.now() - 50);
       const check: ForkCheck = {
         index, branch: child, point: "", lsn: null, timings: {}, totalMs: 0, heldStillMs: null, sessionsEnded: 0, rolledBack: 0, forkSafeMs: 0,
-        invariant: { accounts: "", tellers: "", branches: "", history: "", ok: false }, amcheck: null, writable: false, ok: false,
+        invariant: { accounts: "", tellers: "", branches: "", history: "", ok: false }, amcheck: null, writable: false, checked: false, ok: false,
       };
       try {
         const made = await branch(ctx, name, child, { kind: "torture", host: false, idle: "off", every: "off" });
@@ -225,6 +230,7 @@ export async function torture(ctx: Ctx, name: string, options: TortureOptions, o
         });
         check.heldStillMs = await ctx.agent.stalls(parent.machine, asked).then((stalls) => stalls.maxGapMs, () => null);
         check.invariant = await invariant(ctx, made.db);
+        check.checked = true;
         if (options.amcheck) check.amcheck = await amcheck(ctx, made.db);
         await ctx.agent.query(made.db.machine, `CREATE TABLE bp_torture_probe (x int); INSERT INTO bp_torture_probe VALUES (1); DROP TABLE bp_torture_probe`, { timeoutMs: 10_000 });
         check.writable = true;
@@ -257,7 +263,8 @@ export async function torture(ctx: Ctx, name: string, options: TortureOptions, o
     parent: { invariant: await invariant(ctx, settled), amcheck: options.amcheck ? await amcheck(ctx, settled) : null },
     load: { where: load.where, output: load.output().slice(-8_000) },
     clean: forks.filter((check) => check.ok).length,
-    corrupt: forks.filter((check) => !check.ok).length,
+    corrupt: forks.filter((check) => check.checked && !check.ok).length,
+    unchecked: forks.filter((check) => !check.checked).length,
   };
   mkdirSync(options.out, { recursive: true });
   const stamp = startedAt.toISOString().replace(/[:.]/g, "-");
@@ -276,7 +283,7 @@ export function tortureMarkdown(report: TortureReport): string {
   return [
     `# Fork torture: ${report.db}`,
     "",
-    `**${report.forks.length} forks under pgbench load (${report.options.clients} clients ${report.load.where ?? ""}, scale ${report.options.scale}): ${report.clean} clean, ${report.corrupt} not.**`,
+    `**${report.forks.length} forks under pgbench load (${report.options.clients} clients ${report.load.where ?? ""}, scale ${report.options.scale}): ${report.clean} clean, ${report.corrupt} not${report.unchecked ? `, ${report.unchecked} could not be checked` : ""}.**`,
     "",
     `- Transactions in flight at the capture, rolled back in the fork: median ${summarize(forks.map((check) => check.rolledBack)).median} per fork; forks that had at least one: ${forks.filter((check) => check.rolledBack > 0).length} of ${forks.length}.`,
     `- Logical invariant (Σ accounts = Σ tellers = Σ branches = Σ history) held in ${report.forks.filter((check) => check.invariant.ok).length} of ${report.forks.length} forks.`,
@@ -295,7 +302,8 @@ export function tortureMarkdown(report: TortureReport): string {
     "",
     `Inherited sessions the agent ended per fork: median ${summarize(forks.map((check) => check.sessionsEnded)).median} (the clients, and the agent's own connection from before the fork).`,
     "",
-    ...report.forks.filter((check) => !check.ok).map((check) => `- fork ${check.index} (${check.branch}): ${check.error ?? JSON.stringify({ invariant: check.invariant, amcheck: check.amcheck?.output })}`),
+    ...(report.corrupt ? ["Forks that failed a check:", "", ...report.forks.filter((check) => check.checked && !check.ok).map((check) => `- fork ${check.index} (${check.branch}): ${check.error ?? JSON.stringify({ invariant: check.invariant, amcheck: check.amcheck?.output })}`), ""] : []),
+    ...(report.unchecked ? ["Forks that could not be checked:", "", ...report.forks.filter((check) => !check.checked).map((check) => `- fork ${check.index} (${check.branch}): ${check.error ?? "?"}`), ""] : []),
     "",
   ].join("\n");
 }

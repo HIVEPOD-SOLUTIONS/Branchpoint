@@ -382,10 +382,16 @@ program
   .action(async (name: string, options: { forks: number; scale: number; clients: number; init?: boolean; amcheck: boolean; keep?: boolean; load: LoadPlace; out: string }) =>
     withCtx(async (ctx) => {
       const report = await torture(ctx, name, { ...options, init: Boolean(options.init), keep: Boolean(options.keep) }, (check) =>
-        say(`fork ${String(check.index).padStart(3)}: ${check.ok ? "clean" : "NOT CLEAN"}  ${ms(check.totalMs)} to safe, held still ${check.heldStillMs === null ? "?" : ms(check.heldStillMs)}, ${check.sessionsEnded} sessions ended, ${check.rolledBack} rolled back, invariant ${check.invariant.ok ? "ok" : "BROKEN"}, amcheck ${check.amcheck ? (check.amcheck.ok ? "ok" : "FAILED") : "-"}${check.error ? `: ${check.error}` : ""}`),
+        say(
+          check.checked
+            ? `fork ${String(check.index).padStart(3)}: ${check.ok ? "clean" : "NOT CLEAN"}  ${ms(check.totalMs)} to safe, held still ${check.heldStillMs === null ? "?" : ms(check.heldStillMs)}, ${check.sessionsEnded} sessions ended, ${check.rolledBack} rolled back, invariant ${check.invariant.ok ? "ok" : "BROKEN"}, amcheck ${check.amcheck ? (check.amcheck.ok ? "ok" : "FAILED") : "-"}${check.error ? `: ${check.error}` : ""}`
+            : `fork ${String(check.index).padStart(3)}: NOT CHECKED: ${check.error ?? "?"}`,
+        ),
       );
-      say(`\n${report.forks.length} forks under load, ${report.corrupt} not clean; parent invariant ${report.parent.invariant.ok ? "held" : "BROKEN"}`);
+      say(`\n${report.forks.length} forks under load: ${report.clean} clean, ${report.corrupt} not${report.unchecked ? `, ${report.unchecked} not checked` : ""}; parent invariant ${report.parent.invariant.ok ? "held" : "BROKEN"}`);
+      // 1: something is not sound; 2: all that was checked is, but not every fork could be checked.
       if (report.corrupt > 0 || !report.parent.invariant.ok) process.exitCode = 1;
+      else if (report.unchecked > 0) process.exitCode = 2;
     }),
   );
 

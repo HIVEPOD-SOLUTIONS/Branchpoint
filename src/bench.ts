@@ -55,23 +55,31 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
     ctx.log(`pgbench -i -s ${options.scale}`);
     await pgbenchInit(ctx, parent, options.scale);
   }
+  // A checkpoint first, as a database that has run a while has had one: a cold copy then has little WAL to replay and
+  // starts with an empty buffer cache. Taken soon after pgbench -i without one, a cold copy replays the whole load and
+  // fills its cache doing so, which is not what a copy of a running database meets.
+  await ctx.agent.query(parent.machine, `CHECKPOINT`);
   // pgbench_accounts into shared_buffers: a sequential scan of a large table goes through a small ring and would not.
   await ctx.agent.query(parent.machine, `CREATE EXTENSION IF NOT EXISTS pg_prewarm; SELECT pg_prewarm('pgbench_accounts'); SELECT pg_prewarm('pgbench_accounts_pkey')`);
   const parentScan = await ctx.agent.probe(parent.machine, SCAN);
   ctx.log(`parent: full scan ${ms(parentScan.executionMs)}, ${parentScan.sharedHit} buffers hit, ${parentScan.sharedRead} read`);
 
   if (want("branch")) {
-    const total: number[] = [], captureMs: number[] = [], lookup: number[] = [], scan: number[] = [], reads: number[] = [];
+    const total: number[] = [], captureMs: number[] = [], lookup: number[] = [], scan: number[] = [], reads: number[] = [], again: number[] = [];
     for (let run = 1; run <= options.runs; run += 1) {
       const made = await branch(ctx, name, `bench-b${run}`, { kind: "bench", host: false, idle: "off", every: "off" });
       const first = await ctx.agent.probe(made.db.machine, LOOKUP);
       const whole = await ctx.agent.probe(made.db.machine, SCAN);
+      // The first scan touches each page of the shared memory for the first time; the second one shows the cache as
+      // the branch keeps it.
+      const second = await ctx.agent.probe(made.db.machine, SCAN);
       total.push(made.total);
       captureMs.push(made.timings["capture"] ?? Number.NaN);
       lookup.push(first.executionMs);
       scan.push(whole.executionMs);
       reads.push(whole.sharedRead);
-      ctx.log(`branch ${run}: ${ms(made.total)} to safe, first lookup ${ms(first.executionMs)}, scan ${ms(whole.executionMs)} (${whole.sharedRead} reads)`);
+      again.push(second.executionMs);
+      ctx.log(`branch ${run}: ${ms(made.total)} to safe, first lookup ${ms(first.executionMs)}, scan ${ms(whole.executionMs)} (${whole.sharedRead} reads, ${whole.sharedHit} hits), again ${ms(second.executionMs)}`);
       await remove(ctx, made.db.name);
     }
     add("Branch: capture → safe to use", total);
@@ -79,10 +87,11 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
     add("Branch: first query (index lookup)", lookup);
     add("Branch: full scan of pgbench_accounts", scan);
     add("Branch: buffers read from disk during the scan", reads, "count");
+    add("Branch: the same scan again", again);
   }
 
   if (want("cold")) {
-    const total: number[] = [], lookup: number[] = [], scan: number[] = [], reads: number[] = [];
+    const total: number[] = [], lookup: number[] = [], scan: number[] = [], reads: number[] = [], again: number[] = [];
     for (let run = 1; run <= options.runs; run += 1) {
       const started = performance.now();
       const { history: point } = await capture(ctx, parent, "bench");
@@ -91,10 +100,12 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
       const first = await ctx.agent.probe(cold.machine, LOOKUP);
       total.push(performance.now() - started);
       const whole = await ctx.agent.probe(cold.machine, SCAN);
+      const second = await ctx.agent.probe(cold.machine, SCAN);
       lookup.push(first.executionMs);
       scan.push(whole.executionMs);
       reads.push(whole.sharedRead);
-      ctx.log(`cold ${run}: ${ms(total.at(-1)!)} to first answer, first lookup ${ms(first.executionMs)}, scan ${ms(whole.executionMs)} (${whole.sharedRead} reads)`);
+      again.push(second.executionMs);
+      ctx.log(`cold ${run}: ${ms(total.at(-1)!)} to first answer, first lookup ${ms(first.executionMs)}, scan ${ms(whole.executionMs)} (${whole.sharedRead} reads, ${whole.sharedHit} hits), again ${ms(second.executionMs)}`);
       await remove(ctx, cold.name);
       await removePoint(ctx, point.point);
     }
@@ -102,6 +113,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
     add("Cold copy: first query (index lookup)", lookup);
     add("Cold copy: full scan of pgbench_accounts", scan);
     add("Cold copy: buffers read from disk during the scan", reads, "count");
+    add("Cold copy: the same scan again", again);
   }
 
   if (want("memory")) {

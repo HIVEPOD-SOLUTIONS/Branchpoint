@@ -7,11 +7,12 @@ on the right) and the status page in a browser tab beside it.
 ## Setup, off camera
 
 Ubuntu's `postgresql-client-18` has no pgbench (the server package has it), so pgbench runs from the `postgres:18`
-image, on the host's network, with Branchpoint's CA where the connection string looks for it:
+image, on the host's network, with Branchpoint's CA where the connection string looks for it. `--init` passes
+Ctrl-C on to pgbench, which as the first process of its container would not stop on it:
 
 ```bash
 cat >> ~/.bashrc <<'EOF'
-pgbench() { docker run --rm -it --network host -v "$HOME/.branchpoint/tls:$HOME/.branchpoint/tls:ro" docker.io/library/postgres:18 pgbench "$@"; }
+pgbench() { docker run --rm -it --init --network host -v "$HOME/.branchpoint/tls:$HOME/.branchpoint/tls:ro" docker.io/library/postgres:18 pgbench "$@"; }
 EOF
 source ~/.bashrc
 ```

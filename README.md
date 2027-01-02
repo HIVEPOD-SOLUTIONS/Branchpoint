@@ -4,6 +4,10 @@
 live branches that start with a warm buffer cache, point-in-time restore without WAL replay, and scale to zero with
 wake on connect. Your team runs it on one server.
 
+**Demo video (under 3 minutes): [youtu.be/aqAZzGQkxFM](https://youtu.be/aqAZzGQkxFM)**: a branch of a running
+database under load, a dropped table brought back by point-in-time restore, and a sleeping database woken by a
+connection, on EC2.
+
 Real output, from an EC2 instance running virtax:
 
 ```console

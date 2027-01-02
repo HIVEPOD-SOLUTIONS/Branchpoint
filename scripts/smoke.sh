@@ -28,7 +28,13 @@ bp point main --pin
 bp points main
 bp info fix-migration
 bp restore main --at "1s ago"
+# Every fault once: `bp branch` and `bp restore` as processes of their own, SIGKILLed at each step, then `bp gc`.
+bp torture main --faults 23 --scale 1 --clients 2 --amcheck-every 5 --out "$BP_HOME/results"
+bp gc
+bp bench main --only density --density-branches 6 --density-at-once 3 --out "$BP_HOME/results"
 bp hibernate fix-migration
+# A new domain: every database moves, the sleeping one woken for its certificate and put back to sleep.
+bp init --domain db2.test
 bp wake fix-migration
 bp rm fix-migration --yes
 bp rm main --yes

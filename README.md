@@ -201,6 +201,46 @@ It also records, per fork, how long the parent was **held still**: the agent run
 It records the inherited sessions ended and transactions rolled back, too. After the load stops, the parent passes
 the same checks. The report goes to `bench/results/torture-*.md`.
 
+## Proof: all or nothing under faults
+
+A branch and a restore take several steps against virtax: a point, a disk, a machine, the wait for it to run and be
+made safe, a host. A `bp` can be killed between any two, a machine can be stopped as it starts, a server can lose
+power. Each operation is therefore a transaction with **one commit**:
+
+* **Branch.** What it makes (the point, the disk, the machine) carries its **owner**, `<computer>.<pid>.<start>`.
+  Its last step takes the owner off the machine: that is the commit. A step that fails takes away what came before it.
+* **Restore.** The new machine starts beside the database without its name. The commit is one change that gives it
+  the database's name with a **generation** one above the old machine's: from then on it is the database, whatever
+  happens. Then the host is pointed at it, and the old machine is retired.
+* **`bp gc`** puts right what a killed `bp` left. A branch not committed is taken away; so is a restore not committed,
+  and the database stays as it was. A restore that was committed is finished: hosts pointed at it, the old machine
+  retired. It never touches what a `bp` that still runs owns, so it is safe beside anything.
+* A fork the agent could not make safe without an error is **not handed over**: the branch or restore fails and is
+  undone. A wait for a machine that someone stopped gives up at once, not after 180 s.
+
+`bp torture <db> --faults 100` proves it under pgbench load. Each round does one operation with one fault in it:
+
+| Fault | What happens |
+|---|---|
+| `crash-branch:<step>`, `crash-restore:<step>` | `bp branch` / `bp restore` runs as a process of its own and is killed with **SIGKILL** right after one step (`BP_CRASH_AT`): every step, in turn |
+| `crash-branch:random`, `crash-restore:random` | the same, killed at a random moment |
+| `stop-branch`, `stop-restore` | the new machine is stopped by force as soon as it exists, while `bp` carries on |
+| `power-cut` | the database's machine is stopped by force under load and started again, after a commit was acknowledged |
+
+Then it runs `bp gc`, as an operator would, and checks:
+
+* **All or nothing.** The outcome is "nothing" (no branch; the database as it was) or "all" (a whole, sound branch;
+  the database restored). For a kill at a known step it is the one the commit says: nothing before it, all after.
+* **Nothing left behind.** No machine, disk or point of a `bp` that has gone, no restore machine, one machine with
+  the database's name, and every host of it at that machine.
+* **The database is sound.** pgbench's invariant holds, it takes a write, and pg_amcheck passes every few rounds.
+* **A restore is wholly one state.** Marks written just before and just after the target point tell which state the
+  database is in, and they must agree with the machine it runs on.
+* **Durability.** A commit acknowledged just before a power cut is there after it.
+
+On virtax's fake control plane every fault passes, both in process (`test/faults.test.ts`) and with real `bp`
+processes killed with SIGKILL (`scripts/smoke.sh`). The report goes to `bench/results/faults-*.md`.
+
 ## Scale to zero
 
 virtax hibernates on request and leaves "idle" to you. Branchpoint's answer:
@@ -277,7 +317,10 @@ Ubuntu's generic kernel and asks for a reboot. Two scripts make a cloud server f
   (it needs a 72-vCPU quota, and a metal instance takes up to 20 minutes to boot). It checks the quota first and
   prints the increase request if it is too low.
 
-Without a domain, use `<ip-with-dashes>.sslip.io`: every name under it resolves to that address.
+Without a domain, use `<ip-with-dashes>.sslip.io`: every name under it resolves to that address. When the server's
+address changes (an EC2 instance stopped and started, without an Elastic IP), run `bp init --domain` with the new
+one: every database moves there. Its host is made again under the new name, and its Postgres is given the new
+certificate; a sleeping one is woken for that and put back to sleep.
 
 ```bash
 git clone https://github.com/HIVEPOD-SOLUTIONS/Branchpoint && cd Branchpoint
@@ -289,6 +332,7 @@ virtax-install up deploy/cluster.toml
 export VIRTAX_API_KEY=…                     # the operator key virtax-install saved in deploy/.virtax-state/
 bin/bp init --api <the server's own address> --domain 34-77-1-2.sslip.io   # or db.example.com, pointed at the server
 scripts/day1.sh                             # the four risky things, PASS/FAIL
+scripts/proofs.sh 100 50                    # in tmux: 100 faults under load, then 50 branches from one point
 ```
 
 Without a cluster, `scripts/status-demo.sh` runs virtax's own fake control plane with simulated agents, makes a
@@ -308,7 +352,10 @@ inside the machines: sessions, WAL and idle time are simulated, and `staging` go
 | `bp hibernate <name>` · `bp wake <name>` | by hand |
 | `bp connect <name> [--psql]` · `bp proxy <name>` | reach it |
 | `bp daemon [--metrics 127.0.0.1:9187]` | scale to zero, rolling points, retention; status page, `/state`, `/metrics` |
-| `bp torture <name> [--forks 100]` · `bp bench <name>` | the proof and the numbers |
+| `bp torture <name> [--forks 100]` · `bp torture <name> --faults 100 [--fault crash-branch …]` | the proof |
+| `bp bench <name> [--only density --density-branches 100]` | the numbers; density starts many branches from one point on one worker |
+| `bp init [--domain <new>]` | set up; with a new domain, every database moves there |
+| `bp gc [--dry-run]` | put right what a killed `bp` left half done, and remove what nothing needs |
 | `bp rm <name>` · `bp doctor` · `bp init` | |
 
 `bp daemon --metrics 127.0.0.1:9187` serves three things, all read-only:
@@ -334,8 +381,9 @@ with `vx` all show up. [`deploy/bp-daemon.service`](deploy/bp-daemon.service) ru
 | Controller | create, branch, branch of branch, points, restore with host cut-over, hibernate/wake, remove, daemon (idle → hibernate, rolling points only on WAL change, retention, the family tree and events it reports, its HTTP routes and the status page's script), all through the real SDK against **virtax's own fake control plane** with a simulated agent behind its guest channel | `bun run test` |
 | Agent | **Node and the bundled agent** inside a **real `postgres:18`** container, started as init starts it (from its directory, environment cleared), driven over its socket with init's own `Configure` and `Hook` calls. A hand-made fork (sessions holding a row lock, a running query, a subscription with its slot, archiving, a synchronous standby that never comes) is checked hazard by hazard, plus TLS with `sslnegotiation=direct`, stall detection and wake | `bun run test:pg` |
 | Agent, long-lived | 4000 status calls over one connection from a Node HTTP/2 client, which drops a connection whose peer sends invalid frames | `bun run soak:agent` |
-| CLI | the Node bundle, end to end, against the fake cluster (on Node) in another process | `scripts/smoke.sh` |
-| Real cluster | the four risks, then the torture test and benchmarks | `scripts/day1.sh`, `bp torture`, `bp bench` |
+| Faults, density, domain | branch and restore stopped after every step, what `bp gc` makes of each, failures undone without gc, gc beside a running `bp`. Then on Node (Node 22 on the PATH or in `BP_NODE`), long scenarios in one run: the whole fault run with every fault once under load, density with branches started from one point a few at a time, and a move to a new domain with a sleeping database and one without a host | `bun run test` |
+| CLI | the Node bundle, end to end, against the fake cluster (on Node) in another process, with `bp torture --faults` killing real `bp` processes at every step, density, and `bp init` moving every database to a new domain | `scripts/smoke.sh` |
+| Real cluster | the four risks, then the torture test and benchmarks; the fault run, density and a long torture run one after another | `scripts/day1.sh`, `bp torture`, `bp bench`, `scripts/proofs.sh` |
 
 ## Limits, honestly
 
@@ -346,6 +394,12 @@ with `vx` all show up. [`deploy/bp-daemon.service`](deploy/bp-daemon.service) ru
 * Jobs inside the database (`pg_cron` and similar) run in the branch too. Turn them off there if they reach outside.
 * Branches are for development, testing, analysis and recovery. The parent's durability is whatever its virtax disk
   gives (on one host, one copy).
+* `bp create` is not all or nothing yet: a `bp` killed while creating leaves a database without its host, which
+  `bp rm` takes away.
+* Writes to a database while it is being restored go to the old machine and are not in the restored one: a restore
+  puts the database back as it was, and they come after that.
+* An owner on another computer cannot be asked whether it still runs: `bp gc` waits 6 hours before it takes what that
+  owner left.
 
 ## Built during the hackathon
 

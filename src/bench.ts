@@ -4,6 +4,8 @@
 //   cold     the same, from a copy of the same point's disk booted fresh: what storage-only branching gives,
 //            with crash recovery and an empty buffer cache
 //   memory   what a branch adds to its worker's memory, idle and after writing
+//   density  many branches of one database started from one point on one worker: how many, how fast, and what
+//            they add to its memory and to the storage pool (not run unless asked for)
 //   restore  point-in-time restore of the database, and the cut-over within it
 //   wake     hibernate, wake, and a connection to a hibernated database (through `bp proxy`, and through the
 //            database's --wakes host when psql 17+ and a domain are at hand)
@@ -24,15 +26,34 @@ import { hasPgbench, pgbenchInit, type TortureReport } from "./torture.ts";
 import { formatSize } from "./units.ts";
 import { APP, L, NET, copyBootDisk, database, machineName, runningWithin, toHistory, type Database } from "./vx.ts";
 
-export const PARTS = ["branch", "cold", "memory", "restore", "wake", "clean"] as const;
+export const PARTS = ["branch", "cold", "memory", "density", "restore", "wake", "clean"] as const;
 export type Part = (typeof PARTS)[number];
+/** What `bp bench` measures unless told: density starts many machines, and runs only when asked for. */
+export const DEFAULT_PARTS: Part[] = PARTS.filter((part) => part !== "density");
 
 export interface BenchOptions {
   runs: number;
   scale: number;
   memoryBranches: number;
+  /** How many branches the density part starts, and how many at a time. */
+  densityBranches?: number;
+  densityAtOnce?: number;
   parts: Part[];
   out: string;
+}
+
+/** `work` over `items`, at most `limit` at a time; each answer in the place of its item. */
+async function mapLimit<T, R>(items: readonly T[], limit: number, work: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const answers: R[] = new Array(items.length);
+  let next = 0;
+  const lane = async () => {
+    while (next < items.length) {
+      const index = next++;
+      answers[index] = await work(items[index]!, index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  return answers;
 }
 
 interface Row {
@@ -159,6 +180,51 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
     for (const db of made) await remove(ctx, db.name);
   }
 
+  if (want("density")) {
+    // Branches started from one point share its memory copy-on-write: how many fit on one worker, and what each adds.
+    const wanted = options.densityBranches ?? 20;
+    const atOnce = options.densityAtOnce ?? 8;
+    const worker = parent.machine.on;
+    const inUse = async () => (await ctx.client.node.get(worker)).memoryInUse ?? Number.NaN;
+    const pool = async () => ctx.client.cluster.pool().then((each) => each.volumes.reduce((sum, volume) => sum + volume.used, 0), () => Number.NaN);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10_000));
+    await settle();
+    const before = { memory: await inUse(), pool: await pool() };
+    const point = (await capture(ctx, parent, "bench")).history;
+    const made: Database[] = [];
+    const safe: number[] = [];
+    const refused: string[] = [];
+    const started = performance.now();
+    // Started `atOnce` at a time; the first that fails ends the starting: it is as many as the worker takes.
+    await mapLimit(Array.from({ length: wanted }, (_, index) => index + 1), atOnce, async (index) => {
+      if (refused.length > 0) return;
+      try {
+        const done = await branch(ctx, name, `bench-d${index}`, { point: point.point.id, host: false, idle: "off", every: "off" });
+        made.push(done.db);
+        safe.push(done.total);
+      } catch (error) {
+        refused.push(`bench-d${index}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+    const startedAll = performance.now() - started;
+    ctx.log(`density: ${made.length} of ${wanted} branches running${refused.length ? `; then ${refused[0]}` : ""}`);
+    await settle();
+    const idle = { memory: await inUse(), pool: await pool() };
+    // Each reads every page of pgbench_accounts: from the parent's buffers, which stay shared while they are only read.
+    const scanned = await mapLimit(made, atOnce, (db) => ctx.agent.query(db.machine, SCAN, { timeoutMs: 120_000 }).then(() => true, () => false));
+    await settle();
+    const read = await inUse();
+    const k = Math.max(made.length, 1);
+    add(`Density: branches of a ${formatSize(parent.machine.memory)} database from one point, ${atOnce} at a time`, [made.length], "count", refused.length ? `of ${wanted} asked; then ${refused[0]}` : `of ${wanted} asked, on a worker with ${formatSize((await ctx.client.node.get(worker)).memoryTotal)}`);
+    add("Density: all of them started and safe (wall clock)", [startedAll]);
+    add("Density: each, from asking to safe to use", safe);
+    add("Density: worker memory added per branch, idle", [(idle.memory - before.memory) / k], "bytes", `${formatSize(idle.memory - before.memory)} for all ${made.length}`);
+    add("Density: worker memory added per branch, after each read all of pgbench_accounts", [(read - before.memory) / k], "bytes", `${scanned.filter(Boolean).length} of ${made.length} answered the scan`);
+    add("Density: storage pool added per branch", [(idle.pool - before.pool) / k], "bytes");
+    await mapLimit(made, atOnce, (db) => remove(ctx, db.name).catch((error: unknown) => ctx.log(`${db.name} stays: ${String(error)}`)));
+    await removePoint(ctx, point.point).catch(() => {});
+  }
+
   if (want("restore")) {
     const total: number[] = [], cutOver: number[] = [];
     const target = await capture(ctx, parent, "manual", { pin: true });
@@ -243,7 +309,7 @@ export async function bench(ctx: Ctx, name: string, options: BenchOptions): Prom
 async function coldCopy(ctx: Ctx, parent: Database, pointId: string, name: string): Promise<Database> {
   const { client, config } = ctx;
   const point = toHistory(await client.point.get(pointId as PointId))!;
-  const disk = await copyBootDisk(client, point.point, `${machineName(name)}-boot`, { [L.app]: APP, [L.db]: name });
+  const disk = await copyBootDisk(client, point.point, `${machineName(name)}-boot`, { [L.app]: APP, [L.db]: name, [L.owner]: ctx.owner });
   const source = parent.machine;
   let machine = await client.machine.create({
     name: machineName(name),

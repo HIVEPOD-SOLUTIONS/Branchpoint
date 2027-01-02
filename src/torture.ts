@@ -36,6 +36,8 @@ export interface TortureOptions {
   load: LoadPlace;
   /** How long the load runs before the first fork; 5 s unless given. */
   warmUpMs?: number;
+  /** pgbench's transactions a second, all clients together (-R); as fast as it goes unless given. */
+  rate?: number;
 }
 
 export interface Invariant {
@@ -70,7 +72,7 @@ export interface TortureReport {
   db: string;
   startedAt: string;
   finishedAt: string;
-  options: Omit<TortureOptions, "out" | "warmUpMs">;
+  options: Omit<TortureOptions, "out" | "warmUpMs" | "rate">;
   forks: ForkCheck[];
   parent: { invariant: Invariant; amcheck: { ok: boolean; code: number; output: string } | null };
   load: { where: string; output: string };
@@ -110,25 +112,28 @@ export async function hasPgbench(ctx: Ctx, db: Database): Promise<boolean> {
   return (rows[0] as { made: boolean }).made;
 }
 
-interface Load {
+export interface Load {
   where: string;
   output: () => string;
+  /** Points the load at the database's machine as it is now, and starts it again if it has stopped: after a restore
+   * (a new machine, a new address) or a power cut its clients are gone, and pgbench with them. */
+  ensure: (db: Database) => Promise<void>;
   stop: () => Promise<void>;
 }
 
-const pgbench = (host: string, clients: number) => [
-  "pgbench", "-h", host, "-U", "postgres", "-n", "-c", String(clients), "-j", String(Math.min(clients, 4)), "-T", "86400", "-P", "10", "postgres",
+const pgbench = (host: string, clients: number, rate?: number) => [
+  "pgbench", "-h", host, "-U", "postgres", "-n", "-c", String(clients), "-j", String(Math.min(clients, 4)), "-T", "86400", "-P", "10",
+  ...(rate ? ["-R", String(rate)] : []),
+  "postgres",
 ];
 
-function collect(process: Process): () => string {
-  let text = "";
+function collect(process: Process, into: { text: string }): void {
   void (async () => {
-    for await (const chunk of process.output) text += decoder.decode(chunk);
+    for await (const chunk of process.output) into.text += decoder.decode(chunk);
   })().catch(() => {});
   void (async () => {
-    for await (const chunk of process.errors) text += decoder.decode(chunk);
+    for await (const chunk of process.errors) into.text += decoder.decode(chunk);
   })().catch(() => {});
-  return () => text;
 }
 
 /** pgbench reads nothing: its input is closed at once. */
@@ -143,19 +148,46 @@ async function stopProcess(process: Process): Promise<void> {
   await Promise.race([process.exit.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 10_000))]);
 }
 
+/** A pgbench run that can be started again elsewhere: where it runs and where it connects come from `place`. */
+function restartable(ctx: Ctx, db: Database, where: string, place: (db: Database) => Promise<{ machine: OciMachine | Database["machine"]; command: string[]; env?: Record<string, string> }>): Promise<Load> {
+  const log = { text: "" };
+  let target = "";
+  let running: { process: Process; exited: boolean } | null = null;
+  const start = async (now: Database) => {
+    const { machine, command, env } = await place(now);
+    const process = await spawnLoad(ctx, machine, command, env);
+    const started = { process, exited: false };
+    void process.exit.then(() => (started.exited = true), () => (started.exited = true));
+    collect(process, log);
+    running = started;
+    target = now.machine.id;
+  };
+  const load: Load = {
+    where,
+    output: () => log.text,
+    ensure: async (now) => {
+      if (running && !running.exited && target === now.machine.id) return;
+      if (running && !running.exited) await stopProcess(running.process);
+      await start(now);
+    },
+    stop: async () => {
+      if (running && !running.exited) await stopProcess(running.process);
+    },
+  };
+  return start(db).then(() => load);
+}
+
 /** pgbench inside the database's machine, on loopback. A fork carries a copy of the pgbench process too, and virtax's
  * init may stop it before the agent's hook runs: its sessions are then gone, rolled back by Postgres itself. */
-async function loadInside(ctx: Ctx, db: Database, clients: number): Promise<Load> {
-  const process = await spawnLoad(ctx, db.machine, pgbench("127.0.0.1", clients));
-  return { where: "inside the database's machine", output: collect(process), stop: () => stopProcess(process) };
+function loadInside(ctx: Ctx, db: Database, clients: number, rate?: number): Promise<Load> {
+  return restartable(ctx, db, "inside the database's machine", async (now) => ({ machine: now.machine, command: pgbench("127.0.0.1", clients, rate) }));
 }
 
 /** pgbench in a machine of its own on Branchpoint's network, reaching the database at its address with its password. */
-async function loadOutside(ctx: Ctx, db: Database, clients: number): Promise<Load> {
+async function loadOutside(ctx: Ctx, db: Database, clients: number, rate?: number): Promise<Load> {
   const { client, config } = ctx;
   const secret = password(db);
   if (!secret) throw new Error(`there is no password for ${db.root} on this computer: run torture where the database was made, or with --load inside`);
-  const address = (await client.machine.net(db.machine, NET)).ip;
   const name = `${machineName(db.name)}-load`;
   const retire = async (machine: OciMachine | { id: OciMachine["id"] }) => {
     await client.machine.stop(machine.id, { force: true, wait: true }).catch(() => {});
@@ -164,7 +196,9 @@ async function loadOutside(ctx: Ctx, db: Database, clients: number): Promise<Loa
   // One left by a run that was cut short.
   for (const old of await client.machine.list({ labels: { [L.app]: APP, [L.load]: db.name } })) await retire(old);
 
-  const disk = await client.disk.copy(await baseDisk(client, config.image), { name: `${name}-boot`, labels: { [L.app]: APP, [L.load]: db.name } }, { wait: true });
+  // Owned by this run, so a `bp gc` beside it leaves the load alone; once this run has gone, gc takes it.
+  const labels = { [L.app]: APP, [L.load]: db.name, [L.owner]: ctx.owner };
+  const disk = await client.disk.copy(await baseDisk(client, config.image), { name: `${name}-boot`, labels }, { wait: true });
   let machine = (await client.machine.create({
     name,
     from: await client.image.oci(disk),
@@ -174,7 +208,7 @@ async function loadOutside(ctx: Ctx, db: Database, clients: number): Promise<Loa
     command: ["sleep"],
     args: ["infinity"],
     devices: [client.machine.device.net({ name: NET, network: config.network as NetworkId })],
-    labels: { [L.app]: APP, [L.load]: db.name },
+    labels,
   })) as OciMachine;
   machine = await runningWithin(client, machine);
   const now = await client.machine.get(machine);
@@ -183,15 +217,21 @@ async function loadOutside(ctx: Ctx, db: Database, clients: number): Promise<Loa
     const ended = now.kind === "oci" && now.ended ? ("code" in now.ended ? `its command ended with code ${now.ended.code}` : `its command ended on ${now.ended.signal}`) : `it is ${now.phase}`;
     throw new Error(`the load machine did not stay up: ${ended}`);
   }
-  const process = await spawnLoad(ctx, machine, pgbench(address, clients), { PGPASSWORD: secret });
-  return {
-    where: `from a machine of their own, over the network to ${address}`,
-    output: collect(process),
-    stop: async () => {
-      await stopProcess(process);
-      await retire(machine);
-    },
-  };
+  const address = async (of: Database) => (await client.machine.net(of.machine, NET)).ip;
+  const load = await restartable(ctx, db, `from a machine of their own, over the network to ${await address(db)}`, async (to) => ({
+    machine,
+    command: pgbench(await address(to), clients, rate),
+    env: { PGPASSWORD: secret },
+  }));
+  return { ...load, stop: async () => {
+    await load.stop();
+    await retire(machine);
+  } };
+}
+
+/** The pgbench load a torture run writes with. */
+export function startLoad(ctx: Ctx, db: Database, place: LoadPlace, clients: number, rate?: number): Promise<Load> {
+  return place === "inside" ? loadInside(ctx, db, clients, rate) : loadOutside(ctx, db, clients, rate);
 }
 
 export async function torture(ctx: Ctx, name: string, options: TortureOptions, onFork: (check: ForkCheck) => void = () => {}): Promise<TortureReport> {
@@ -204,7 +244,7 @@ export async function torture(ctx: Ctx, name: string, options: TortureOptions, o
     await pgbenchInit(ctx, parent, options.scale);
   }
 
-  const load = options.load === "inside" ? await loadInside(ctx, parent, options.clients) : await loadOutside(ctx, parent, options.clients);
+  const load = await startLoad(ctx, parent, options.load, options.clients, options.rate);
   ctx.log(`${options.clients} pgbench clients running ${load.where}`);
   await new Promise((resolve) => setTimeout(resolve, options.warmUpMs ?? 5_000));
 

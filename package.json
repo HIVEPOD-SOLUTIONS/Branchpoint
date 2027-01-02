@@ -17,7 +17,7 @@
     "build:agent": "bun build agent/main.ts --target=node --external pg-native --outfile dist/bp-agent.js",
     "bp": "bun run build >/dev/null && ./bin/bp",
     "typecheck": "tsc --noEmit",
-    "test": "bun test test/units.test.ts test/controller.test.ts",
+    "test": "bun test test/units.test.ts test/controller.test.ts test/faults.test.ts",
     "test:pg": "BP_TEST_PG=1 bun test test/agent-pg.test.ts",
     "build:fake": "bun build scripts/fake-cluster.ts --target=node --outfile dist/fake-cluster.js",
     "soak:agent": "bun run build:agent >/dev/null && bun build scripts/soak-agent.ts --target=node --outfile dist/soak-agent.js >/dev/null && ${BP_NODE:-node} dist/soak-agent.js ."

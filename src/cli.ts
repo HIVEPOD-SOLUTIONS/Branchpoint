@@ -7,13 +7,14 @@ import { fileURLToPath } from "node:url";
 import { Command, Option } from "commander";
 import { failed, type Client } from "virtax";
 import { AGENT_SERVICE } from "../shared/protocol.ts";
-import { PARTS, bench, type Part } from "./bench.ts";
+import { DEFAULT_PARTS, PARTS, bench, type Part } from "./bench.ts";
 import { loadConfig, paths, saveConfig, type Config } from "./config.ts";
 import { Daemon } from "./daemon.ts";
 import * as ops from "./ops.ts";
 import { proxy } from "./proxy.ts";
 import { ms } from "./stats.ts";
 import { ensureTls } from "./tls.ts";
+import { FAULTS, faultTorture, faultsNamed } from "./faults.ts";
 import { torture, type LoadPlace } from "./torture.ts";
 import { formatDuration, formatMoment, formatSize, parseDuration, parseMoment } from "./units.ts";
 import { APP, L, databases, database, history, hostsOf, open, type Database } from "./vx.ts";
@@ -66,6 +67,7 @@ program
   .option("--image <image>", "the Postgres image", "docker.io/library/postgres:18")
   .action(async (options: { api?: string; apiKey?: string; domain?: string; image: string }) => {
     const config = loadConfig();
+    const before = config.domain;
     if (options.api) config.api = options.api;
     if (options.apiKey) config.apiKey = options.apiKey;
     if (options.domain) config.domain = options.domain.replace(/^\*\./, "").replace(/\.$/, "");
@@ -97,6 +99,11 @@ program
       say(`base disk: ${base.id} (${formatSize(base.size)})`);
       saveConfig(config);
       say(`saved ${paths.config()}`);
+      // A new domain (the server's address changed, say): the databases there are moved to it.
+      if (before && config.domain && before !== config.domain) {
+        say(`moving the databases from ${before} to ${config.domain}`);
+        for (const line of await ops.moveDomain(ops.context(client, config, note))) say(`  ${line}`);
+      }
     } finally {
       await client.close();
     }
@@ -138,13 +145,17 @@ program
 
 program
   .command("gc")
-  .description("remove what Branchpoint left behind that nothing needs: load machines, points, disks")
+  .description("put right branches and restores a killed bp left half done, and remove what nothing needs: load machines, points, disks")
   .option("--dry-run", "say what would go, and remove nothing")
   .action(async (options: { dryRun?: boolean }) =>
     withCtx(async (ctx) => {
       const used = async () => (await ctx.client.cluster.pool()).volumes.reduce((sum, volume) => sum + volume.used, 0);
       const before = await used();
-      const gone = await ops.collectGarbage(ctx, options);
+      const { recovered, ...gone } = await ops.collectGarbage(ctx, options);
+      if (recovered.length > 0) {
+        say(options.dryRun ? "would put right:" : "put right:");
+        for (const line of recovered) say(`  ${line}`);
+      }
       const verb = options.dryRun ? "would remove" : "removed";
       for (const [what, list] of Object.entries(gone)) {
         say(`${verb} ${list.length} ${what}`);
@@ -405,9 +416,25 @@ program
   .option("--no-amcheck", "skip pg_amcheck")
   .option("--keep", "keep the branches")
   .addOption(new Option("--load <where>", "where pgbench runs: a machine of its own, over the network, or the database's own machine").choices(["outside", "inside"]).default("outside"))
+  .option("--rate <tps>", "limit pgbench to this many transactions a second, all clients together", (value) => Number(value))
+  .option("--faults <n>", "instead of forks: this many rounds of a branch or a restore with a fault in it (see --fault)", (value) => Number(value))
+  .option("--fault <names...>", `the faults to cycle through, by name or kind: ${[...new Set(FAULTS.map((fault) => fault.split(":")[0]))].join(", ")}`, ["all"])
+  .option("--amcheck-every <n>", "with --faults: pg_amcheck the database every n rounds", (value) => Number(value), 10)
   .option("--out <dir>", "where reports go", resolve("bench/results"))
-  .action(async (name: string, options: { forks: number; scale: number; clients: number; init?: boolean; amcheck: boolean; keep?: boolean; load: LoadPlace; out: string }) =>
+  .action(async (name: string, options: { forks: number; scale: number; clients: number; init?: boolean; amcheck: boolean; keep?: boolean; load: LoadPlace; rate?: number; faults?: number; fault: string[]; amcheckEvery: number; out: string }) =>
     withCtx(async (ctx) => {
+      if (options.faults !== undefined) {
+        const faults = options.fault.includes("all") ? [...FAULTS] : faultsNamed(options.fault);
+        const report = await faultTorture(ctx, name, {
+          rounds: options.faults, faults, amcheckEvery: options.amcheck ? options.amcheckEvery : 0, scale: options.scale, clients: options.clients,
+          init: Boolean(options.init), load: options.load, ...(options.rate ? { rate: options.rate } : {}), out: options.out,
+        }, undefined, (round) =>
+          say(`round ${String(round.index).padStart(3)}: ${round.ok ? "sound" : "NOT SOUND"}  ${round.fault.padEnd(26)} ${(round.outcome ?? "?").padEnd(7)} ${round.ran}${round.amcheck === null ? "" : `, amcheck ${round.amcheck ? "ok" : "FAILED"}`}${round.ok ? "" : `: ${round.problems.join("; ")}`}`),
+        );
+        say(`\n${report.rounds.length} faults: ${report.sound} all or nothing and sound, ${report.unsound} not; the database after: invariant ${report.parent.invariant ? "held" : "BROKEN"}, amcheck ${report.parent.amcheck === null ? "not run" : report.parent.amcheck ? "clean" : "FAILED"}`);
+        if (report.unsound > 0 || !report.parent.invariant || report.parent.amcheck === false) process.exitCode = 1;
+        return;
+      }
       const report = await torture(ctx, name, { ...options, init: Boolean(options.init), keep: Boolean(options.keep) }, (check) =>
         say(
           check.checked
@@ -424,15 +451,20 @@ program
 
 program
   .command("bench <name>")
-  .description("measure branching, cold copies, memory, restore and wake; write a Markdown table")
+  .description("measure branching, cold copies, memory, density, restore and wake; write a Markdown table")
   .option("--runs <n>", "runs of each", (value) => Number(value), 10)
   .option("--scale <n>", "pgbench scale of the data", (value) => Number(value), 10)
   .option("--memory-branches <n>", "branches started at once for the memory measure", (value) => Number(value), 5)
-  .addOption(new Option("--only <parts...>", "measure only these").choices([...PARTS]))
+  .option("--density-branches <n>", "branches the density part starts from one point", (value) => Number(value), 20)
+  .option("--density-at-once <n>", "how many of them are started at a time", (value) => Number(value), 8)
+  .addOption(new Option("--only <parts...>", `measure only these (density only when named: ${DEFAULT_PARTS.join(", ")} otherwise)`).choices([...PARTS]))
   .option("--out <dir>", "where reports go", resolve("bench/results"))
-  .action(async (name: string, options: { runs: number; scale: number; memoryBranches: number; only?: Part[]; out: string }) =>
+  .action(async (name: string, options: { runs: number; scale: number; memoryBranches: number; densityBranches: number; densityAtOnce: number; only?: Part[]; out: string }) =>
     withCtx(async (ctx) => {
-      const done = await bench(ctx, name, { runs: options.runs, scale: options.scale, memoryBranches: options.memoryBranches, parts: options.only ?? [...PARTS], out: options.out });
+      const done = await bench(ctx, name, {
+        runs: options.runs, scale: options.scale, memoryBranches: options.memoryBranches, densityBranches: options.densityBranches, densityAtOnce: options.densityAtOnce,
+        parts: options.only ?? DEFAULT_PARTS, out: options.out,
+      });
       say(done.markdown);
       note(`written to ${done.file}`);
     }),

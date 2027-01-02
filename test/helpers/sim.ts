@@ -24,8 +24,15 @@ export interface SimAgent {
 
 type W = Record<string, any>;
 
+/** Faults the simulated agents show when asked to. */
+export interface SimFaults {
+  /** What every fork reports went wrong making it safe: a branch or a restore must then not be handed over. */
+  forkErrors: string[];
+}
+
 export interface Sim {
   control: Control;
+  faults: SimFaults;
   client: Client;
   /** A new connection: under Bun, one connection stalls once 64 KiB of answers have come over it (Bun's HTTP/2
    * client gives no flow-control credit back), so each test takes its own. */
@@ -41,9 +48,20 @@ const encoder = new TextEncoder();
 
 /** The fake control plane with the simulated agent behind it. `at` binds it where a separate process can reach it,
  * such as 127.0.0.1:7400 for `bp` run against it (scripts/fake-cluster.ts). */
-export async function simControl(at: { address?: string; port?: number; dial?: boolean; lively?: boolean } = {}): Promise<Pick<Sim, "control" | "agents" | "agent" | "execs">> {
+export async function simControl(at: { address?: string; port?: number; dial?: boolean; lively?: boolean } = {}): Promise<Pick<Sim, "control" | "agents" | "agent" | "execs" | "faults">> {
   const { lively, ...bind } = at;
   const agents = new Map<string, SimAgent>();
+  const faults: SimFaults = { forkErrors: [] };
+  // The fault tests' marks table, as Postgres would keep it: a machine started from a point has the marks its source
+  // had when the point was taken (those written before the point existed), then its own.
+  const marks = new Map<string, { round: number; what: string; points: Set<string> }[]>();
+  const marksOf = (machineId: string): { round: number; what: string; points: Set<string> }[] => {
+    const machine: W | undefined = ctl.state["machines"].get(machineId);
+    const from: string | undefined = machine?.["described"]?.["labels"]?.["bp-from"] ?? machine?.["labels"]?.["bp-from"];
+    const point: W | undefined = from ? (ctl.state["points"] as Map<string, W>).get(from) : undefined;
+    const inherited = point && point["of"] !== machineId ? marksOf(point["of"]).filter((each) => !each.points.has(from!)) : [];
+    return [...inherited, ...(marks.get(machineId) ?? [])];
+  };
   const agent = (machine: string) => {
     let found = agents.get(machine);
     if (!found) {
@@ -82,7 +100,7 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
           ? {
               at: new Date(now).toISOString(), machine: machineId, from: "mch_parent", mark: { at: new Date(now).toISOString(), lsn: state.lsn, timeline: 1, clientSessions: 2, openTransactions: 1 },
               lsn: state.lsn, ended: [{ pid: 101, user: "postgres", application: "pgbench", backendType: "client backend", state: "idle in transaction", inTransaction: true, client: "10.64.0.9" }],
-              rolledBack: 1, subscriptionsDisabled: [], slotsDropped: [], settings: {}, forkId: "fork-1", tookMs: 12, deferred: [], done: true, errors: [],
+              rolledBack: 1, subscriptionsDisabled: [], slotsDropped: [], settings: {}, forkId: "fork-1", tookMs: 12, deferred: [], done: true, errors: [...faults.forkErrors],
             }
           : null;
         const status: Status = {
@@ -101,8 +119,18 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
       case METHODS.tls:
         return { ssl: true, wrote: ["/var/lib/postgresql/tls/server.crt", "/var/lib/postgresql/tls/server.key"] };
       case METHODS.query: {
-        const { sql } = decode<QueryRequest>(request);
+        const { sql, params } = decode<QueryRequest>(request);
         state.queries.push(sql);
+        if (sql.startsWith("INSERT INTO bp_fault_marks")) {
+          const [round, what] = params as [number, string];
+          marks.set(machineId, [...(marks.get(machineId) ?? []), { round, what, points: new Set((ctl.state["points"] as Map<string, W>).keys()) }]);
+          return { command: "INSERT", rowCount: 1, fields: [], rows: [], ms: 1 };
+        }
+        if (sql.startsWith("SELECT what FROM bp_fault_marks")) {
+          const [round] = params as [number];
+          const rows = marksOf(machineId).filter((each) => each.round === round).map((each) => ({ what: each.what })).sort((a, b) => a.what.localeCompare(b.what));
+          return { command: "SELECT", rowCount: rows.length, fields: ["what"], rows, ms: 1 };
+        }
         return { command: "SELECT", rowCount: 1, fields: ["ok"], rows: [{ ok: true }], ms: 1 };
       }
       case METHODS.probe:
@@ -164,13 +192,14 @@ export async function simControl(at: { address?: string; port?: number; dial?: b
   // The SDK takes a bare address as one control node's, asks the cluster for its control nodes and dials the one it
   // is told of: a fake on another address must say its own, or callers are handed to whatever answers on 127.0.0.1.
   if (bind.address) for (const node of ctl.state["controls"] as W[]) node["at"] = bind.address;
-  return { control: ctl, agents, agent, execs };
+  return { control: ctl, agents, agent, execs, faults };
 }
 
 export async function sim(): Promise<Sim> {
-  const { control: ctl, agents, agent, execs } = await simControl();
+  const { control: ctl, agents, agent, execs, faults } = await simControl();
   const made: Sim = {
     control: ctl,
+    faults,
     client: await connect({ endpoint: "127.0.0.1" }),
     agents,
     execs,

@@ -64,7 +64,9 @@ describe("a database's life", () => {
     expect(made.fork.done).toBe(true);
     expect(made.fork.rolledBack).toBe(1);
     expect(made.host?.hostname).toBe("fix-migration.db.test");
-    expect(Object.keys(made.timings)).toEqual(["capture", "mark", "disk", "start", "fork-safe", "host"]);
+    expect(Object.keys(made.timings)).toEqual(["capture", "mark", "disk", "start", "fork-safe", "host", "commit"]);
+    // Committed: the machine no longer carries the owner that was making it.
+    expect(made.db.owner).toBeNull();
     // The agent was configured with the branch's own name.
     const services = s.control.state["machines"].get(made.db.machine.id)["inside"]["services"];
     expect(JSON.stringify(services)).toContain("fix-migration");
